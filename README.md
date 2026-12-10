@@ -7,7 +7,7 @@ One shared MCP server catalog and a per-session switch pill for every [Paseo](ht
 ## Features
 
 - **Single source of truth for every agent & Bot:** Reads `~/.agents/mcps/mcp.json` (configurable in Settings or via `MCPSLY_CONFIG`) and injects enabled MCP servers into Antigravity, Pi, Codex, Claude Code, OpenCode, GitHub Copilot, OMP, ACP providers, subagents, and Paseo Bots via `agent.open.before`.
-- **In-session `MCPsly` composer pill:** Toggle any MCP server on or off right above the composer — batch-debounced live reload when idle, automatic apply after busy turns without interrupting active responses.
+- **In-session & pre-send `MCPsly` composer pill:** Toggle any MCP server on or off right above the composer — before sending the first message in a new conversation (right beside **Import session** and on the New Workspace screen) as well as in any active session, with batch-debounced live reload when idle and automatic apply after busy turns.
 - **Sticky defaults for new sessions:** Enabling or disabling an MCP in any session immediately updates the default so every new session opened afterward shares the exact same setting, while already-open sessions keep their own snapshot.
 - **Desktop, Web, iOS & Android:** 100% React Native & Paseo UI components — anchored popover on Desktop/Web, native bottom sheet on iOS/Android, with search filtering, batch `All on` / `All off`, and real-time cross-device sync.
 - **Automatic credential resolution & OAuth refresh:** Supports `!` shell command headers (e.g. `!echo Bearer $(gh auth token)`), `${ENV_VAR}` expansion, OAuth refresh with atomic write-back to `~/.pi/agent/mcp-auth.json`, and `auth.provider` lookups from `~/.pi/agent/auth.json`.

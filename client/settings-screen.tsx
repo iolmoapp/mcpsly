@@ -24,6 +24,7 @@ import {
   setServersRpc,
   stateChangesSub,
 } from "../shared/contracts";
+import { setCachedTheme } from "./theme-store";
 
 const PROVIDER_BADGES = [
   { label: "Antigravity", detail: "HTTP & stdio over ACP" },
@@ -35,6 +36,9 @@ const PROVIDER_BADGES = [
 ] as const;
 
 export function McpslySettingsScreen({ theme, layout }: PluginSurfaceProps) {
+  useEffect(() => {
+    setCachedTheme(theme);
+  }, [theme]);
   const settings = useSettings(mcpslySettings);
   const queryClient = useQueryClient();
   const fetchState = useRpc(getSessionStateRpc);

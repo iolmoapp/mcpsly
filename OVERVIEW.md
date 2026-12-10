@@ -4,9 +4,10 @@ Maintain your MCP servers once in `~/.agents/mcps/mcp.json` (or any path configu
 
 ## Per-session switches that carry forward
 
-Click or tap the **MCPsly** pill above the composer on Desktop, Web, iOS, or Android to enable or disable any MCP server for the active session.
+Click or tap the **MCPsly** pill above the composer on Desktop, Web, iOS, or Android to enable or disable any MCP server — both in brand-new draft conversations (before sending the first message, right beside **Import session** and on the New Workspace screen) and in active sessions.
 
-- Changes apply to the current session immediately when idle (batch-debounced so flipping several switches triggers one clean reload). If a turn is running, MCPsly waits and applies automatically as soon as the turn finishes, or immediately if you tap **Apply now**.
+- Changes in a new draft conversation save immediately and apply when your first message creates the session.
+- Changes in an active session apply immediately when idle (batch-debounced so flipping several switches triggers one clean reload). If a turn is running, MCPsly waits and applies automatically as soon as the turn finishes, or immediately if you tap **Apply now**.
 - Every switch change also updates the sticky default, so every new session or Bot opened afterward inherits the same enabled and disabled MCP servers.
 - Already-open sessions keep their own snapshot until you change their switches directly.
 - On Desktop and Web the pill opens an anchored popover; on iOS and Android it opens a native bottom sheet. Live changes sync across connected devices automatically.
@@ -35,3 +36,5 @@ MCPsly runs locally on the daemon host with zero external runtime dependencies. 
 MCPsly sends outbound HTTP requests only to OAuth token endpoints defined in your stored OAuth discovery metadata (or `https://oauth2.googleapis.com/token` for Google MCP servers) when refreshing expiring tokens. Tool calls and prompts travel to the MCP servers and model providers you enable.
 
 Providers that report `capabilities.mcpServers: false` and history-only session opens are left unchanged. On Pi, MCP server names must contain only letters, digits, `_`, and `-`.
+
+On draft conversations (before the first message is sent) and the New Workspace screen, where Paseo does not mount `addComposerPillItem`, MCPsly adds the matching **MCPsly** pill above the composer by wrapping the shared `react/jsx-runtime` defensively. If a future Paseo release changes those internals, the pill continues working on all active sessions alongside `/mcpsly` and Settings.

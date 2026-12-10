@@ -17,6 +17,7 @@ import {
   setServersRpc,
   stateChangesSub,
 } from "../shared/contracts";
+import { setCachedTheme } from "./theme-store";
 import { ToggleSwitch } from "./toggle-switch";
 
 function transportLabel(transport: McpServerSummary["transport"]): string {
@@ -160,6 +161,9 @@ function createMcpslyPopover(client: PluginClientContext, fallbackAgentId: strin
     );
 
     const colors = theme.colors;
+    useEffect(() => {
+      setCachedTheme(theme);
+    }, [theme]);
     const styles = useMemo(
       () => ({
         root: {
@@ -610,7 +614,10 @@ function createMcpslyPopover(client: PluginClientContext, fallbackAgentId: strin
 }
 
 export function createMcpslyPill(client: PluginClientContext) {
-  return function McpslyPill({ agentId, openPopover }: PluginComposerPillItemProps) {
+  return function McpslyPill({ agentId, theme, openPopover }: PluginComposerPillItemProps) {
+    useEffect(() => {
+      setCachedTheme(theme);
+    }, [theme]);
     const Popover = useMemo(() => createMcpslyPopover(client, agentId), [agentId]);
     return (
       <ComposerPill

@@ -1,10 +1,27 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
+import { installDraftComposerPill } from "./client/draft-pill";
 import { createMcpslyPill } from "./client/mcpsly-pill";
 import { McpslySettingsScreen } from "./client/settings-screen";
 import { getSessionStateRpc, reloadSessionRpc, setServersRpc } from "./shared/contracts";
 
 export default function contribute(client: PluginClientContext) {
   const cleanups: Array<() => void> = [];
+  let ownServerId: string | null = null;
+
+  void client.paseo.hosts
+    .list()
+    .then((directory) => {
+      ownServerId = directory.self.serverId;
+    })
+    .catch(() => undefined);
+
+  const stopDraftPill = installDraftComposerPill({
+    getOwnServerId: () => ownServerId,
+    client,
+  });
+  if (stopDraftPill) {
+    cleanups.push(stopDraftPill);
+  }
 
   cleanups.push(
     client.addComposerPillItem({
