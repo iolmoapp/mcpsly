@@ -62,8 +62,10 @@ interface DraftContextValue {
   hasImportPill: boolean;
 }
 
-const PATCH_STATE_KEY = Symbol.for("mcpsly.draftPillPatch.v1");
+const PATCH_STATE_KEY = Symbol.for("mcpsly.draftPillPatch.v2");
 const DraftCtx = createContext<DraftContextValue | null>(null);
+const InsideImportPillCtx = createContext(false);
+const InsideDraftComposerCtx = createContext(false);
 
 function resolveMutableJsxRuntime(): MutableJsxRuntime | null {
   const candidates: MutableJsxRuntime[] = [];
@@ -721,15 +723,23 @@ function createDraftPillComponents(state: PatchedRuntimeState) {
 
   function DraftImportPillRow(rawProps: Record<string, unknown>) {
     const { __mcpslyOrigType: OrigType, ...props } = rawProps;
+    const alreadyWrapped = useContext(InsideImportPillCtx);
     const draft = useContext(DraftCtx);
-    const handler = pickHandler(state.handlers, draft?.serverId);
     const origEl = origJsx(OrigType, props);
+    // React Native Pressable forwards testID + onPress to its inner View; wrap only the outermost one.
+    if (alreadyWrapped) return origEl;
+
+    const handler = pickHandler(state.handlers, draft?.serverId);
     if (!handler) return origEl;
 
     const hints = extractPillHints(props.style, props.children);
+    const guardedOrig = origJsx(InsideImportPillCtx.Provider, {
+      value: true,
+      children: origEl,
+    });
     return (
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-        {origEl as never}
+        {guardedOrig as never}
         <DraftMcpslyPillButton client={handler.client} hints={hints} />
       </View>
     );
@@ -737,8 +747,10 @@ function createDraftPillComponents(state: PatchedRuntimeState) {
 
   function DraftComposerWithPill(rawProps: Record<string, unknown>) {
     const { __mcpslyOrigType: OrigType, __mcpslyForceRow: forceRow, ...props } = rawProps;
+    const alreadyWrapped = useContext(InsideDraftComposerCtx);
     const draft = useContext(DraftCtx);
     const origEl = origJsx(OrigType, props);
+    if (alreadyWrapped) return origEl;
 
     const shouldRenderStandaloneRow =
       Boolean(forceRow) || Boolean(draft && !draft.hasImportPill);
@@ -751,6 +763,10 @@ function createDraftPillComponents(state: PatchedRuntimeState) {
     const handler = pickHandler(state.handlers, serverId);
     if (!handler) return origEl;
 
+    const guardedOrig = origJsx(InsideDraftComposerCtx.Provider, {
+      value: true,
+      children: origEl,
+    });
     return (
       <>
         <View
@@ -773,7 +789,7 @@ function createDraftPillComponents(state: PatchedRuntimeState) {
             <DraftMcpslyPillButton client={handler.client} />
           </View>
         </View>
-        {origEl as never}
+        {guardedOrig as never}
       </>
     );
   }
