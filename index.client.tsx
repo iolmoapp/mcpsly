@@ -1,8 +1,13 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { installDraftComposerPill } from "./client/draft-pill";
+import { installDraftComposerPill, setMcpslyIconUri } from "./client/draft-pill";
 import { createMcpslyPill } from "./client/mcpsly-pill";
 import { McpslySettingsScreen } from "./client/settings-screen";
-import { getSessionStateRpc, reloadSessionRpc, setServersRpc } from "./shared/contracts";
+import {
+  getListingAssetsRpc,
+  getSessionStateRpc,
+  reloadSessionRpc,
+  setServersRpc,
+} from "./shared/contracts";
 
 export default function contribute(client: PluginClientContext) {
   const cleanups: Array<() => void> = [];
@@ -12,6 +17,14 @@ export default function contribute(client: PluginClientContext) {
     .list()
     .then((directory) => {
       ownServerId = directory.self.serverId;
+    })
+    .catch(() => undefined);
+
+  // Preload MCPsly's icon so Settings -> Plugins replaces the placeholder "M" tile immediately.
+  void client
+    .rpc(getListingAssetsRpc, {})
+    .then((assets) => {
+      if (assets.iconUri) setMcpslyIconUri(assets.iconUri);
     })
     .catch(() => undefined);
 
@@ -56,7 +69,7 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(
     client.addSlashCommand({
       name: "mcpsly",
-      description: "Enable, disable, or reload MCP servers for this session and future sessions",
+      description: "Enable, disable, or reload MCP servers for this session",
       argumentHint: "[on|off|toggle <name> | all on|off | reload]",
       context: "agent",
       async onSubmit({ args, agent, rpc, openSettings }) {

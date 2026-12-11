@@ -24,6 +24,7 @@ import {
   setServersRpc,
   stateChangesSub,
 } from "../shared/contracts";
+import { setMcpslyIconUri } from "./draft-pill";
 import { setCachedTheme } from "./theme-store";
 
 const PROVIDER_BADGES = [
@@ -69,6 +70,12 @@ export function McpslySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     queryFn: () => fetchAssets({}),
     staleTime: 60_000,
   });
+
+  useEffect(() => {
+    if (assetsQuery.data?.iconUri) {
+      setMcpslyIconUri(assetsQuery.data.iconUri);
+    }
+  }, [assetsQuery.data?.iconUri]);
 
   const subInput = useMemo(() => ({}), []);
   const handleSubEvent = useCallback(() => {
@@ -317,7 +324,7 @@ export function McpslySettingsScreen({ theme, layout }: PluginSurfaceProps) {
       </SettingsSection>
 
       <SettingsSection
-        title={`Default MCP servers (${enabledCount}/${servers.length})`}
+        title={`Default MCP servers for new sessions (${enabledCount}/${servers.length})`}
         trailing={
           servers.length > 0 ? (
             <View style={styles.inlineActions}>

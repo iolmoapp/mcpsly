@@ -49,10 +49,14 @@ export default function contribute(server: PluginServerContext) {
     return { configPath: DEFAULT_CONFIG_PATH, autoReload: true };
   }
 
-  async function buildStatePayload(agentId?: string): Promise<SessionStatePayload> {
+  async function buildStatePayload(options: {
+    agentId?: string;
+    draftKey?: string;
+  } = {}): Promise<SessionStatePayload> {
+    const { agentId, draftKey } = options;
     const runtime = await readRuntimeSettings();
     const loaded = loadMcpConfig(runtime.configPath);
-    const desiredMap = store.resolveSessionMap(agentId, loaded.servers);
+    const desiredMap = store.resolveMap({ agentId, draftKey }, loaded.servers);
     const appliedMap = store.getAppliedMap(agentId);
 
     const servers = loaded.servers.map((entry) => {
@@ -79,7 +83,7 @@ export default function contribute(server: PluginServerContext) {
       configExists: loaded.configExists,
       autoReload: runtime.autoReload,
       revision: store.getRevision(),
-      syncStatus: store.getSyncStatus(agentId, desiredMap, runtime.autoReload),
+      syncStatus: store.getSyncStatus(agentId, desiredMap),
       syncError: store.getSyncError(agentId),
       enabledCount,
       totalCount: servers.length,
@@ -163,7 +167,13 @@ export default function contribute(server: PluginServerContext) {
     const loaded = loadMcpConfig(runtime.configPath);
     if (!loaded.configExists || loaded.servers.length === 0) return;
 
-    const sessionMap = store.ensureSessionSnapshot(request.agentId, loaded.servers);
+    const sessionMap = store.ensureSessionSnapshot(
+      request.agentId,
+      loaded.servers,
+      request.reason === "create"
+        ? { workspaceId: request.workspaceId, background: Boolean(request.background) }
+        : undefined,
+    );
     const enabledServers = loaded.servers.filter((entry) => {
       if (!sessionMap[entry.name]) return false;
       if (request.mcpServers?.[entry.name]) return false;
@@ -218,29 +228,38 @@ export default function contribute(server: PluginServerContext) {
     store.removeSession(agent.id);
   });
 
-  server.handle(getSessionStateRpc, async ({ agentId }) => {
-    return buildStatePayload(agentId);
+  server.handle(getSessionStateRpc, async ({ agentId, draftKey }) => {
+    return buildStatePayload({ agentId, draftKey });
   });
 
-  server.handle(setServersRpc, async ({ agentId, updates, applyImmediately }, { paseo }) => {
+  server.handle(setServersRpc, async ({ agentId, draftKey, updates, applyImmediately }, { paseo }) => {
     const runtime = await readRuntimeSettings();
     const loaded = loadMcpConfig(runtime.configPath);
-    const { changedForSession } = store.applyUpdates(agentId, updates, loaded.servers);
 
-    if (agentId && changedForSession) {
-      if (applyImmediately) {
-        await applySessionReload(paseo, agentId, false);
-      } else if (runtime.autoReload) {
-        scheduleSessionReload(paseo, agentId);
+    if (agentId) {
+      const { changedForSession } = store.applySessionUpdates(agentId, updates, loaded.servers);
+      if (changedForSession) {
+        if (applyImmediately) {
+          await applySessionReload(paseo, agentId, false);
+        } else if (runtime.autoReload) {
+          scheduleSessionReload(paseo, agentId);
+        }
       }
+      return buildStatePayload({ agentId });
     }
 
-    return buildStatePayload(agentId);
+    if (draftKey) {
+      store.applyDraftUpdates(draftKey, updates, loaded.servers);
+      return buildStatePayload({ draftKey });
+    }
+
+    store.applyDefaultUpdates(updates, loaded.servers);
+    return buildStatePayload({});
   });
 
   server.handle(reloadSessionRpc, async ({ agentId, force }, { paseo }) => {
     await applySessionReload(paseo, agentId, Boolean(force));
-    return buildStatePayload(agentId);
+    return buildStatePayload({ agentId });
   });
 
   server.handle(getListingAssetsRpc, async () => {

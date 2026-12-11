@@ -1,7 +1,7 @@
 {
   "id": "mcpsly",
   "name": "MCPsly",
-  "description": "Single source of truth for shared MCP servers across every Paseo agent and Bot, with per-session switches that carry forward to new sessions.",
+  "description": "Single source of truth for shared MCP servers across every Paseo agent and Bot, with per-session switches and global defaults in Settings.",
   "icon": "assets/icon.png",
   "media": [
     "assets/hero.png",

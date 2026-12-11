@@ -4,6 +4,8 @@ import path from "node:path";
 import type { SessionSyncStatus } from "../shared/contracts";
 import type { ParsedMcpServer } from "./config";
 
+export const NEW_WORKSPACE_DRAFT_KEY = "__new_workspace__";
+
 interface PersistedState {
   version: 1;
   defaults: Record<string, boolean>;
@@ -28,6 +30,7 @@ function mapsEqual(a: Record<string, boolean>, b: Record<string, boolean>): bool
 export class McpslyStateStore {
   private data: PersistedState = { version: 1, defaults: {}, sessions: {} };
   private revision = 1;
+  private draftOverrides = new Map<string, Record<string, boolean>>();
   private appliedMaps = new Map<string, Record<string, boolean>>();
   private syncErrors = new Map<string, string>();
   private reloadingAgents = new Set<string>();
@@ -98,8 +101,15 @@ export class McpslyStateStore {
     return typeof stored === "boolean" ? stored : server.defaultEnabled;
   }
 
-  resolveSessionMap(agentId: string | undefined, servers: readonly ParsedMcpServer[]): Record<string, boolean> {
-    const sessionMap = agentId ? this.data.sessions[agentId] : undefined;
+  resolveMap(
+    options: { agentId?: string; draftKey?: string },
+    servers: readonly ParsedMcpServer[],
+  ): Record<string, boolean> {
+    const sessionMap = options.agentId
+      ? this.data.sessions[options.agentId]
+      : options.draftKey
+        ? this.draftOverrides.get(options.draftKey)
+        : undefined;
     const out: Record<string, boolean> = {};
     for (const server of servers) {
       if (sessionMap && typeof sessionMap[server.name] === "boolean") {
@@ -111,15 +121,38 @@ export class McpslyStateStore {
     return out;
   }
 
+  private consumeDraftOverride(workspaceId: string | null): Record<string, boolean> | undefined {
+    if (workspaceId && this.draftOverrides.has(workspaceId)) {
+      const found = this.draftOverrides.get(workspaceId);
+      this.draftOverrides.delete(workspaceId);
+      return found;
+    }
+    if (this.draftOverrides.has(NEW_WORKSPACE_DRAFT_KEY)) {
+      const found = this.draftOverrides.get(NEW_WORKSPACE_DRAFT_KEY);
+      this.draftOverrides.delete(NEW_WORKSPACE_DRAFT_KEY);
+      return found;
+    }
+    return undefined;
+  }
+
   /**
-   * Freezes the current sticky defaults onto a session when it first opens so later toggles
-   * in other sessions do not unexpectedly mutate already-open sessions.
+   * Freezes the initial MCP map onto a session when it first opens. New foreground sessions
+   * consume any pending pre-send draft override for that workspace; otherwise they inherit
+   * General Settings defaults so future sessions stay consistent with plugin settings.
    */
-  ensureSessionSnapshot(agentId: string, servers: readonly ParsedMcpServer[]): Record<string, boolean> {
+  ensureSessionSnapshot(
+    agentId: string,
+    servers: readonly ParsedMcpServer[],
+    draftConsumeContext?: { workspaceId: string | null; background: boolean },
+  ): Record<string, boolean> {
     let existing = this.data.sessions[agentId];
     let dirty = false;
     if (!existing) {
-      existing = {};
+      const pendingDraft =
+        draftConsumeContext && !draftConsumeContext.background
+          ? this.consumeDraftOverride(draftConsumeContext.workspaceId)
+          : undefined;
+      existing = pendingDraft ? { ...pendingDraft } : {};
       this.data.sessions[agentId] = existing;
       dirty = true;
     }
@@ -137,42 +170,55 @@ export class McpslyStateStore {
     return out;
   }
 
-  /**
-   * Updates enabled flags for this session AND updates sticky defaults so every new session
-   * opened afterward inherits the same setting.
-   */
-  applyUpdates(
-    agentId: string | undefined,
+  /** Updates MCP switches for ONE active session only (never mutates general settings defaults). */
+  applySessionUpdates(
+    agentId: string,
     updates: Record<string, boolean>,
     servers: readonly ParsedMcpServer[],
   ): { changedForSession: boolean; desiredMap: Record<string, boolean> } {
-    let sessionMap: Record<string, boolean> | undefined;
-    if (agentId) {
-      // Snapshot untouched servers before mutating defaults so only toggled keys change on this session.
-      sessionMap = { ...this.resolveSessionMap(agentId, servers) };
-      this.data.sessions[agentId] = sessionMap;
-    }
+    const sessionMap = { ...this.resolveMap({ agentId }, servers) };
+    this.data.sessions[agentId] = sessionMap;
 
     let changedForSession = false;
     for (const [name, value] of Object.entries(updates)) {
-      this.data.defaults[name] = value;
-      if (sessionMap) {
-        if (sessionMap[name] !== value) {
-          changedForSession = true;
-        }
-        sessionMap[name] = value;
+      if (sessionMap[name] !== value) {
+        changedForSession = true;
       }
+      sessionMap[name] = value;
     }
 
     this.save();
-    if (agentId) {
-      this.syncErrors.delete(agentId);
+    this.syncErrors.delete(agentId);
+    this.emit(agentId);
+    return { changedForSession, desiredMap: sessionMap };
+  }
+
+  /** Stores one-shot pre-send switches for a draft conversation (never mutates general defaults). */
+  applyDraftUpdates(
+    draftKey: string,
+    updates: Record<string, boolean>,
+    servers: readonly ParsedMcpServer[],
+  ): Record<string, boolean> {
+    const draftMap = { ...this.resolveMap({ draftKey }, servers) };
+    for (const [name, value] of Object.entries(updates)) {
+      draftMap[name] = value;
     }
-    this.emit(agentId ?? null);
-    return {
-      changedForSession,
-      desiredMap: this.resolveSessionMap(agentId, servers),
-    };
+    this.draftOverrides.set(draftKey, draftMap);
+    this.emit(null);
+    return draftMap;
+  }
+
+  /** Updates general settings defaults used by all future sessions. */
+  applyDefaultUpdates(
+    updates: Record<string, boolean>,
+    servers: readonly ParsedMcpServer[],
+  ): Record<string, boolean> {
+    for (const [name, value] of Object.entries(updates)) {
+      this.data.defaults[name] = value;
+    }
+    this.save();
+    this.emit(null);
+    return this.resolveMap({}, servers);
   }
 
   markApplied(agentId: string, enabledMap: Record<string, boolean>): void {
@@ -238,7 +284,6 @@ export class McpslyStateStore {
   getSyncStatus(
     agentId: string | undefined,
     desiredMap: Record<string, boolean>,
-    autoReload: boolean,
   ): SessionSyncStatus {
     if (!agentId) return "idle";
     if (this.reloadingAgents.has(agentId)) return "reloading";
@@ -248,7 +293,7 @@ export class McpslyStateStore {
     const applied = this.appliedMaps.get(agentId);
     if (!applied) return "idle";
     if (mapsEqual(applied, desiredMap)) return "synced";
-    return autoReload ? "pending_apply" : "pending_apply";
+    return "pending_apply";
   }
 
   removeSession(agentId: string): void {

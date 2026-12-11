@@ -8,6 +8,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import {
   ActivityIndicator,
@@ -59,13 +60,43 @@ interface PatchedRuntimeState {
 
 interface DraftContextValue {
   serverId: string;
+  workspaceId: string;
   hasImportPill: boolean;
 }
 
-const PATCH_STATE_KEY = Symbol.for("mcpsly.draftPillPatch.v2");
+const PATCH_STATE_KEY = Symbol.for("mcpsly.draftPillPatch.v3");
+const NEW_WORKSPACE_DRAFT_KEY = "__new_workspace__";
 const DraftCtx = createContext<DraftContextValue | null>(null);
 const InsideImportPillCtx = createContext(false);
 const InsideDraftComposerCtx = createContext(false);
+
+// Shared reactive icon URI so local PluginTile("MCPsly") renders icon.png instead of placeholder "M".
+let mcpslyIconUri: string | null = null;
+const iconListeners = new Set<() => void>();
+
+export function setMcpslyIconUri(uri: string | null): void {
+  if (mcpslyIconUri === uri) return;
+  mcpslyIconUri = uri;
+  for (const listener of iconListeners) listener();
+}
+
+function subscribeIcon(listener: () => void): () => void {
+  iconListeners.add(listener);
+  return () => iconListeners.delete(listener);
+}
+
+function getIconSnapshot(): string | null {
+  return mcpslyIconUri;
+}
+
+function isMcpslyLocalPluginTileProps(props: Record<string, unknown>): boolean {
+  if (props.name !== "MCPsly" || props.icon) return false;
+  if (props.size !== undefined && props.size !== "lg" && props.size !== "md") return false;
+  for (const key of Object.keys(props)) {
+    if (key !== "name" && key !== "size" && key !== "icon" && key !== "key") return false;
+  }
+  return true;
+}
 
 function resolveMutableJsxRuntime(): MutableJsxRuntime | null {
   const candidates: MutableJsxRuntime[] = [];
@@ -165,11 +196,13 @@ function DraftMcpslyModal({
   visible,
   onClose,
   client,
+  draftKey,
   theme,
 }: {
   visible: boolean;
   onClose: () => void;
   client: PluginClientContext;
+  draftKey: string;
   theme: McpslyTheme;
 }) {
   const { width } = useWindowDimensions();
@@ -185,7 +218,7 @@ function DraftMcpslyModal({
   const loadState = useCallback(async () => {
     if (!hasDataRef.current) setLoading(true);
     try {
-      const next = await client.rpc(getSessionStateRpc, {});
+      const next = await client.rpc(getSessionStateRpc, { draftKey });
       hasDataRef.current = true;
       setData(next);
       setError(null);
@@ -196,7 +229,7 @@ function DraftMcpslyModal({
         const remaining: Record<string, boolean> = {};
         for (const key of keys) {
           const srv = next.servers.find((s) => s.name === key);
-          if (srv && srv.defaultEnabled !== prev[key]) {
+          if (srv && srv.enabled !== prev[key]) {
             remaining[key] = prev[key]!;
           } else {
             changed = true;
@@ -209,25 +242,25 @@ function DraftMcpslyModal({
     } finally {
       setLoading(false);
     }
-  }, [client]);
+  }, [client, draftKey]);
 
   useEffect(() => {
     if (!visible) return;
     void loadState();
-    const release = client.subscribe(stateChangesSub, {}, () => {
+    const release = client.subscribe(stateChangesSub, { draftKey }, () => {
       void loadState();
     });
     return () => {
       release();
     };
-  }, [visible, client, loadState]);
+  }, [visible, client, draftKey, loadState]);
 
   const servers = data?.servers ?? [];
   const effectiveServers = useMemo(
     () =>
       servers.map((server) => ({
         ...server,
-        enabled: server.name in optimistic ? optimistic[server.name]! : server.defaultEnabled,
+        enabled: server.name in optimistic ? optimistic[server.name]! : server.enabled,
       })),
     [servers, optimistic],
   );
@@ -252,7 +285,7 @@ function DraftMcpslyModal({
     async (updates: Record<string, boolean>) => {
       setOptimistic((prev) => ({ ...prev, ...updates }));
       try {
-        const next = await client.rpc(setServersRpc, { updates });
+        const next = await client.rpc(setServersRpc, { draftKey, updates });
         setData(next);
         setError(null);
       } catch (err) {
@@ -264,7 +297,7 @@ function DraftMcpslyModal({
         setError(err instanceof Error ? err.message : "Could not update MCP setting");
       }
     },
-    [client],
+    [client, draftKey],
   );
 
   const toggleAll = useCallback(
@@ -621,7 +654,7 @@ function DraftMcpslyModal({
             }}
           >
             <Text numberOfLines={1} style={{ flex: 1, color: colors.foregroundMuted, fontSize: 11 }}>
-              Applies to this new chat &amp; future sessions
+              Applies to this session only
             </Text>
             <Pressable
               accessibilityRole="button"
@@ -645,9 +678,11 @@ function DraftMcpslyModal({
 
 function DraftMcpslyPillButton({
   client,
+  draftKey,
   hints,
 }: {
   client: PluginClientContext;
+  draftKey: string;
   hints?: PillStyleHints;
 }) {
   const cachedTheme = useCachedTheme();
@@ -699,6 +734,7 @@ function DraftMcpslyPillButton({
         visible={open}
         onClose={() => setOpen(false)}
         client={client}
+        draftKey={draftKey}
         theme={theme}
       />
     </>
@@ -710,15 +746,22 @@ function createDraftPillComponents(state: PatchedRuntimeState) {
 
   function DraftProvider(props: {
     serverId: string;
+    workspaceId: string;
     hasImportPill: boolean;
     children: unknown;
   }) {
-    const { serverId, hasImportPill, children } = props;
+    const { serverId, workspaceId, hasImportPill, children } = props;
     const value = useMemo<DraftContextValue>(
-      () => ({ serverId, hasImportPill }),
-      [serverId, hasImportPill],
+      () => ({ serverId, workspaceId, hasImportPill }),
+      [serverId, workspaceId, hasImportPill],
     );
     return origJsx(DraftCtx.Provider, { value, children });
+  }
+
+  function McpslyPluginTileWrapper(rawProps: Record<string, unknown>) {
+    const { __mcpslyOrigType: OrigType, ...props } = rawProps;
+    const iconUri = useSyncExternalStore(subscribeIcon, getIconSnapshot, getIconSnapshot);
+    return origJsx(OrigType, iconUri ? { ...props, icon: iconUri } : props);
   }
 
   function DraftImportPillRow(rawProps: Record<string, unknown>) {
@@ -732,6 +775,7 @@ function createDraftPillComponents(state: PatchedRuntimeState) {
     const handler = pickHandler(state.handlers, draft?.serverId);
     if (!handler) return origEl;
 
+    const draftKey = draft?.workspaceId || NEW_WORKSPACE_DRAFT_KEY;
     const hints = extractPillHints(props.style, props.children);
     const guardedOrig = origJsx(InsideImportPillCtx.Provider, {
       value: true,
@@ -740,7 +784,7 @@ function createDraftPillComponents(state: PatchedRuntimeState) {
     return (
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
         {guardedOrig as never}
-        <DraftMcpslyPillButton client={handler.client} hints={hints} />
+        <DraftMcpslyPillButton client={handler.client} draftKey={draftKey} hints={hints} />
       </View>
     );
   }
@@ -763,6 +807,10 @@ function createDraftPillComponents(state: PatchedRuntimeState) {
     const handler = pickHandler(state.handlers, serverId);
     if (!handler) return origEl;
 
+    const draftKey =
+      (typeof props.workspaceId === "string" && props.workspaceId) ||
+      draft?.workspaceId ||
+      NEW_WORKSPACE_DRAFT_KEY;
     const guardedOrig = origJsx(InsideDraftComposerCtx.Provider, {
       value: true,
       children: origEl,
@@ -786,7 +834,7 @@ function createDraftPillComponents(state: PatchedRuntimeState) {
               alignItems: "center",
             }}
           >
-            <DraftMcpslyPillButton client={handler.client} />
+            <DraftMcpslyPillButton client={handler.client} draftKey={draftKey} />
           </View>
         </View>
         {guardedOrig as never}
@@ -794,7 +842,7 @@ function createDraftPillComponents(state: PatchedRuntimeState) {
     );
   }
 
-  return { DraftProvider, DraftImportPillRow, DraftComposerWithPill };
+  return { DraftProvider, McpslyPluginTileWrapper, DraftImportPillRow, DraftComposerWithPill };
 }
 
 /**
@@ -815,7 +863,7 @@ export function installDraftComposerPill(handler: DraftHandler): (() => void) | 
       origJsxs,
       handlers: new Set(),
     };
-    const { DraftProvider, DraftImportPillRow, DraftComposerWithPill } =
+    const { DraftProvider, McpslyPluginTileWrapper, DraftImportPillRow, DraftComposerWithPill } =
       createDraftPillComponents(state);
 
     const wrapCall = (orig: JsxFn): JsxFn =>
@@ -840,6 +888,7 @@ export function installDraftComposerPill(handler: DraftHandler): (() => void) | 
               DraftProvider,
               {
                 serverId: props.serverId,
+                workspaceId: props.workspaceId,
                 hasImportPill: typeof props.onOpenImportSheet === "function",
                 children: inner,
               },
@@ -869,6 +918,19 @@ export function installDraftComposerPill(handler: DraftHandler): (() => void) | 
             return origJsx(
               DraftComposerWithPill,
               { ...props, __mcpslyOrigType: type, __mcpslyForceRow: true },
+              resolvedKey,
+            );
+          }
+
+          // 4. Local PluginTile for MCPsly in Settings -> Plugins (replaces placeholder "M" with icon.png).
+          if (
+            type !== McpslyPluginTileWrapper &&
+            typeof type === "function" &&
+            isMcpslyLocalPluginTileProps(props)
+          ) {
+            return origJsx(
+              McpslyPluginTileWrapper,
+              { ...props, __mcpslyOrigType: type },
               resolvedKey,
             );
           }

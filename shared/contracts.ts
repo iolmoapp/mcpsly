@@ -58,6 +58,7 @@ export const getSessionStateRpc = defineRpc({
   name: "mcpsly.session.get",
   input: z.object({
     agentId: z.string().optional(),
+    draftKey: z.string().optional(),
   }),
   output: SessionStatePayloadSchema,
 });
@@ -66,6 +67,7 @@ export const setServersRpc = defineRpc({
   name: "mcpsly.session.set",
   input: z.object({
     agentId: z.string().optional(),
+    draftKey: z.string().optional(),
     updates: z.record(z.string(), z.boolean()),
     applyImmediately: z.boolean().optional(),
   }),
@@ -104,6 +106,7 @@ export const stateChangesSub = defineSubscription({
   name: "mcpsly.state.changes",
   input: z.object({
     agentId: z.string().optional(),
+    draftKey: z.string().optional(),
   }),
   event: z.object({
     revision: z.number(),

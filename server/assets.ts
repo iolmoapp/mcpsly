@@ -76,9 +76,9 @@ export async function getListingAssets(): Promise<ListingAssetsPayload> {
       iconUri: null,
       media: [],
       overview: "",
-      version: "1.0.0",
+      version: "1.2.0",
       description:
-        "Single source of truth for shared MCP servers across every Paseo agent and Bot, with per-session switches that carry forward to new sessions.",
+        "Single source of truth for shared MCP servers across every Paseo agent and Bot, with per-session switches and global defaults in Settings.",
     };
   }
 
@@ -102,7 +102,7 @@ export async function getListingAssets(): Promise<ListingAssetsPayload> {
       id: "hero",
       title: "Per-Session Pill",
       caption:
-        "Toggle any MCP server right above the composer — changes apply to the current chat and carry forward as the default for new sessions.",
+        "Toggle any MCP server right above the composer for this session only — future sessions start clean from General Settings defaults.",
       uri: heroUri,
     });
   }

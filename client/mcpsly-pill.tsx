@@ -594,7 +594,7 @@ function createMcpslyPopover(client: PluginClientContext, fallbackAgentId: strin
 
         <View style={styles.footer}>
           <Text numberOfLines={1} style={styles.footerNote}>
-            Applies to this session & new sessions
+            Applies to this session only
           </Text>
           <Pressable
             accessibilityRole="button"
