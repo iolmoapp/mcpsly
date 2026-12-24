@@ -38,7 +38,9 @@ import {
 } from "./runtime-bin";
 import type { McpslyStateStore } from "./state";
 import {
+  type CodexOptionValue,
   type CodexRenderServer,
+  CODEX_MODELED_KEYS,
   parseCodexMcpServers,
   removeCodexMcpServer,
   replaceCodexManagedBlock,
@@ -310,6 +312,7 @@ function readExternalFromCodex(filePath: string): DiscoveredExternalServer[] {
         entry: {
           url: item.url,
           ...(Object.keys(headers).length > 0 ? { headers } : {}),
+          ...(item.extra && Object.keys(item.extra).length > 0 ? { codex: item.extra } : {}),
         },
       });
     } else if (item.command) {
@@ -319,11 +322,31 @@ function readExternalFromCodex(filePath: string): DiscoveredExternalServer[] {
           command: item.command,
           ...(item.args && item.args.length > 0 ? { args: item.args } : {}),
           ...(item.env && Object.keys(item.env).length > 0 ? { env: item.env } : {}),
+          ...(item.extra && Object.keys(item.extra).length > 0 ? { codex: item.extra } : {}),
         },
       });
     }
   }
   return out;
+}
+
+/** Codex-only options kept under a catalog entry's `codex` key, rendered back into config.toml. */
+export function codexExtrasFrom(raw: Record<string, unknown>): Record<string, CodexOptionValue> | undefined {
+  const value = raw.codex;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const out: Record<string, CodexOptionValue> = {};
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    if (CODEX_MODELED_KEYS.has(key) || !/^[A-Za-z0-9_-]+$/.test(key)) continue;
+    if (
+      typeof item === "string" ||
+      typeof item === "boolean" ||
+      (typeof item === "number" && Number.isFinite(item)) ||
+      (Array.isArray(item) && item.every((v) => typeof v === "string"))
+    ) {
+      out[key] = item as CodexOptionValue;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 function readExternalFromOpenCode(filePath: string): DiscoveredExternalServer[] {
@@ -524,6 +547,7 @@ export function buildPiEntry(server: ParsedMcpServer): Record<string, unknown> {
   const copy = { ...server.raw };
   delete copy.disabled;
   delete copy.enabled;
+  delete copy.codex;
   return copy;
 }
 
@@ -556,26 +580,29 @@ function buildCodexEntry(
   configPath: string,
   bins: MaterializedBinaries | null,
 ): CodexRenderServer | null {
+  const extra = codexExtrasFrom(server.raw);
+  const withExtra = (entry: CodexRenderServer): CodexRenderServer =>
+    extra ? { ...entry, extra } : entry;
   if (server.transport === "stdio") {
     if (!server.command) return null;
-    return {
+    return withExtra({
       name: server.name,
       command: server.command,
       ...(server.args && server.args.length > 0 ? { args: server.args } : {}),
       ...(server.env ? { env: server.env } : {}),
-    };
+    });
   }
   if (!server.url) return null;
   if (requiresBridgeForNonPiCli(server)) {
     if (!bins) return null;
     const bridge = makeBridgeCommand(server.name, configPath, bins);
-    return { name: server.name, command: bridge.command, args: bridge.args };
+    return withExtra({ name: server.name, command: bridge.command, args: bridge.args });
   }
-  return {
+  return withExtra({
     name: server.name,
     url: server.url,
     ...(server.headers ? { httpHeaders: server.headers } : {}),
-  };
+  });
 }
 
 const OPENCODE_DEFAULT_TIMEOUT_MS = 30_000;

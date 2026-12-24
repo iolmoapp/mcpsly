@@ -8,7 +8,11 @@ export interface ParsedCodexServer {
   headers?: Record<string, string>;
   bearerTokenEnvVar?: string;
   enabled: boolean;
+  /** Codex-only server options MCPsly does not model (e.g. `startup_timeout_sec`, `env_vars`). */
+  extra?: Record<string, CodexOptionValue>;
 }
+
+export type CodexOptionValue = string | number | boolean | string[];
 
 export interface CodexRenderServer {
   name: string;
@@ -17,7 +21,21 @@ export interface CodexRenderServer {
   command?: string;
   args?: string[];
   env?: Record<string, string>;
+  extra?: Record<string, CodexOptionValue>;
 }
+
+/** Keys MCPsly renders itself; never carried through as Codex extras. */
+export const CODEX_MODELED_KEYS: ReadonlySet<string> = new Set([
+  "url",
+  "command",
+  "args",
+  "env",
+  "http_headers",
+  "headers",
+  "bearer_token_env_var",
+  "enabled",
+  "disabled",
+]);
 
 const START_MARKER = "# mcpsly:start";
 const END_MARKER = "# mcpsly:end";
@@ -137,6 +155,21 @@ function parseStringArray(raw: string): string[] | undefined {
     if (str !== undefined) out.push(str);
   }
   return out;
+}
+
+function parseCodexOptionValue(raw: string): CodexOptionValue | undefined {
+  const trimmed = raw.trim();
+  if (trimmed === "true") return true;
+  if (trimmed === "false") return false;
+  if (/^[+-]?\d+(\.\d+)?$/.test(trimmed)) return Number(trimmed);
+  if (trimmed.startsWith("[")) return parseStringArray(trimmed);
+  return parseTomlString(trimmed);
+}
+
+function formatCodexOptionValue(value: CodexOptionValue): string {
+  if (Array.isArray(value)) return `[${value.map((v) => JSON.stringify(v)).join(", ")}]`;
+  if (typeof value === "string") return JSON.stringify(value);
+  return String(value);
 }
 
 function parseInlineTable(raw: string): Record<string, string> | undefined {
@@ -320,6 +353,9 @@ export function parseCodexMcpServers(tomlText: string): ParsedCodexServer[] {
       else if (rawVal === "true") entry.enabled = true;
     } else if (key === "disabled") {
       if (rawVal === "true") entry.enabled = false;
+    } else if (key && !CODEX_MODELED_KEYS.has(key)) {
+      const val = parseCodexOptionValue(rawVal);
+      if (val !== undefined) entry.extra = { ...(entry.extra ?? {}), [key]: val };
     }
   }
 
@@ -398,6 +434,10 @@ export function renderCodexManagedBlock(servers: readonly CodexRenderServer[]): 
       if (server.env && Object.keys(server.env).length > 0) {
         blocks.push(`env = ${formatInlineStringTable(server.env)}`);
       }
+    }
+    for (const [key, value] of Object.entries(server.extra ?? {})) {
+      if (CODEX_MODELED_KEYS.has(key)) continue;
+      blocks.push(`${formatTomlKey(key)} = ${formatCodexOptionValue(value)}`);
     }
     blocks.push("");
   }
