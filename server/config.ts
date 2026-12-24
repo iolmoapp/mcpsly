@@ -213,23 +213,22 @@ export interface CreateMcpServerInput {
   description?: string;
 }
 
-function writeMcpConfigDoc(configPath: string, doc: Record<string, unknown>): void {
-  mkdirSync(path.dirname(configPath), { recursive: true, mode: 0o700 });
-  const tmp = `${configPath}.mcpsly.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(doc, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-  renameSync(tmp, configPath);
+export interface UpdateMcpServerInput extends CreateMcpServerInput {
+  originalName: string;
 }
 
-/**
- * Adds a brand-new MCP server to the canonical mcp.json file atomically with 0600 permissions.
- */
-export function addServerToMcpConfig(
-  configuredPath: string | undefined,
+function buildEntryFromInput(
   input: CreateMcpServerInput,
-): { configPath: string; name: string } {
-  const name = validateMcpServerName(input.name);
+  previousRaw?: Record<string, unknown>,
+): Record<string, unknown> {
   const description = input.description?.trim() || undefined;
-  let entry: Record<string, unknown>;
+  const preserveKeys = ["exposure", "toolExposure", "timeout", "codemode"] as const;
+  const preserved: Record<string, unknown> = {};
+  if (previousRaw) {
+    for (const k of preserveKeys) {
+      if (previousRaw[k] !== undefined) preserved[k] = previousRaw[k];
+    }
+  }
 
   if (input.transport === "http" || input.transport === "sse") {
     const rawUrl = input.url?.trim() ?? "";
@@ -249,32 +248,56 @@ export function addServerToMcpConfig(
         if (key) headers[key] = v;
       }
     }
-    entry = {
+    if (previousRaw && typeof previousRaw.url === "string") {
+      if (previousRaw.oauth !== undefined) preserved.oauth = previousRaw.oauth;
+      if (previousRaw.auth !== undefined) preserved.auth = previousRaw.auth;
+    }
+    return {
+      ...preserved,
       ...(input.transport === "sse" ? { type: "sse" } : {}),
       url: rawUrl,
       ...(Object.keys(headers).length > 0 ? { headers } : {}),
       ...(description ? { description } : {}),
     };
-  } else {
-    const command = input.command?.trim() ?? "";
-    if (!command) {
-      throw new Error("STDIO servers require a command (e.g. npx or /usr/local/bin/node).");
-    }
-    const args = (input.args ?? []).map((a) => a.trim()).filter((a) => a.length > 0);
-    const env: Record<string, string> = {};
-    if (input.env) {
-      for (const [k, v] of Object.entries(input.env)) {
-        const key = k.trim();
-        if (key) env[key] = v;
-      }
-    }
-    entry = {
-      command,
-      ...(args.length > 0 ? { args } : {}),
-      ...(Object.keys(env).length > 0 ? { env } : {}),
-      ...(description ? { description } : {}),
-    };
   }
+
+  const command = input.command?.trim() ?? "";
+  if (!command) {
+    throw new Error("STDIO servers require a command (e.g. npx or /usr/local/bin/node).");
+  }
+  const args = (input.args ?? []).map((a) => a.trim()).filter((a) => a.length > 0);
+  const env: Record<string, string> = {};
+  if (input.env) {
+    for (const [k, v] of Object.entries(input.env)) {
+      const key = k.trim();
+      if (key) env[key] = v;
+    }
+  }
+  return {
+    ...preserved,
+    command,
+    ...(args.length > 0 ? { args } : {}),
+    ...(Object.keys(env).length > 0 ? { env } : {}),
+    ...(description ? { description } : {}),
+  };
+}
+
+function writeMcpConfigDoc(configPath: string, doc: Record<string, unknown>): void {
+  mkdirSync(path.dirname(configPath), { recursive: true, mode: 0o700 });
+  const tmp = `${configPath}.mcpsly.${process.pid}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(doc, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  renameSync(tmp, configPath);
+}
+
+/**
+ * Adds a brand-new MCP server to the canonical mcp.json file atomically with 0600 permissions.
+ */
+export function addServerToMcpConfig(
+  configuredPath: string | undefined,
+  input: CreateMcpServerInput,
+): { configPath: string; name: string } {
+  const name = validateMcpServerName(input.name);
+  const entry = buildEntryFromInput(input);
 
   const configPath = resolveConfigPath(configuredPath);
   const existing = readJsonSafe<Record<string, unknown>>(configPath) ?? {};
@@ -294,6 +317,61 @@ export function addServerToMcpConfig(
     [mapKey]: currentMap,
   });
   return { configPath, name };
+}
+
+/**
+ * Updates an existing MCP server (and optionally renames it) in canonical mcp.json atomically,
+ * preserving advanced metadata (oauth/auth/timeout/exposure/codemode) when transport stays compatible.
+ */
+export function updateServerInMcpConfig(
+  configuredPath: string | undefined,
+  input: UpdateMcpServerInput,
+): { configPath: string; originalName: string; name: string } {
+  const originalName = input.originalName.trim();
+  if (!originalName || originalName === "paseo") {
+    throw new Error("Invalid MCP server name.");
+  }
+  const name = validateMcpServerName(input.name);
+  const configPath = resolveConfigPath(configuredPath);
+  const existing = readJsonSafe<Record<string, unknown>>(configPath);
+  if (!existing || typeof existing !== "object") {
+    throw new Error(`MCP config file not found at ${configPath}.`);
+  }
+  const mapKey = existing["mcp-servers"] && !existing.mcpServers ? "mcp-servers" : "mcpServers";
+  const currentMap =
+    existing[mapKey] && typeof existing[mapKey] === "object" && !Array.isArray(existing[mapKey])
+      ? (existing[mapKey] as Record<string, unknown>)
+      : {};
+
+  if (!Object.prototype.hasOwnProperty.call(currentMap, originalName)) {
+    throw new Error(`MCP server "${originalName}" was not found.`);
+  }
+  if (name !== originalName && Object.prototype.hasOwnProperty.call(currentMap, name)) {
+    throw new Error(`MCP server "${name}" already exists.`);
+  }
+
+  const prevRaw =
+    currentMap[originalName] &&
+    typeof currentMap[originalName] === "object" &&
+    !Array.isArray(currentMap[originalName])
+      ? (currentMap[originalName] as Record<string, unknown>)
+      : undefined;
+  const updatedEntry = buildEntryFromInput(input, prevRaw);
+
+  const nextMap: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(currentMap)) {
+    if (k === originalName) {
+      nextMap[name] = updatedEntry;
+    } else {
+      nextMap[k] = v;
+    }
+  }
+
+  writeMcpConfigDoc(configPath, {
+    ...existing,
+    [mapKey]: nextMap,
+  });
+  return { configPath, originalName, name };
 }
 
 /**

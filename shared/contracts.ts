@@ -19,6 +19,7 @@ export const SYNC_PLATFORM_IDS = [
   "pi",
   "antigravity",
   "antigravitly",
+  "gem",
   "codex",
   "opencode",
   "claude",
@@ -133,6 +134,61 @@ export const createServerRpc = defineRpc({
     enabledByDefault: z.boolean().optional(),
   }),
   output: SessionStatePayloadSchema,
+});
+
+export const getServerConfigRpc = defineRpc({
+  name: "mcpsly.server.get",
+  input: z.object({
+    name: z.string().min(1).max(128),
+  }),
+  output: z.object({
+    name: z.string(),
+    transport: McpTransportSchema,
+    url: z.string().optional(),
+    headers: z.record(z.string(), z.string()).optional(),
+    command: z.string().optional(),
+    args: z.array(z.string()).optional(),
+    env: z.record(z.string(), z.string()).optional(),
+    description: z.string().optional(),
+    defaultEnabled: z.boolean(),
+    authKind: McpAuthKindSchema,
+    authReady: z.boolean(),
+  }),
+});
+
+export const updateServerRpc = defineRpc({
+  name: "mcpsly.server.update",
+  input: z.object({
+    originalName: z.string().min(1).max(128),
+    name: z.string().min(1).max(64),
+    transport: McpTransportSchema,
+    url: z.string().max(2048).optional(),
+    headers: z.record(z.string(), z.string()).optional(),
+    command: z.string().max(1024).optional(),
+    args: z.array(z.string()).optional(),
+    env: z.record(z.string(), z.string()).optional(),
+    description: z.string().max(400).optional(),
+    enabledByDefault: z.boolean().optional(),
+  }),
+  output: SessionStatePayloadSchema,
+});
+
+export const reconnectServerRpc = defineRpc({
+  name: "mcpsly.server.reconnect",
+  input: z.object({
+    name: z.string().min(1).max(128),
+  }),
+  output: z.object({
+    name: z.string(),
+    ok: z.boolean(),
+    toolCount: z.number().nullable(),
+    authKind: McpAuthKindSchema,
+    authReady: z.boolean(),
+    reloadedSessions: z.number(),
+    queuedSessions: z.number(),
+    message: z.string(),
+    state: SessionStatePayloadSchema,
+  }),
 });
 
 export const deleteServerRpc = defineRpc({

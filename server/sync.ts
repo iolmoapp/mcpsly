@@ -27,6 +27,8 @@ import {
   readJsonSafe,
   removeServerFromMcpConfig,
   resolveConfigPath,
+  type UpdateMcpServerInput,
+  updateServerInMcpConfig,
 } from "./config";
 import {
   ensureRuntimeBinaries,
@@ -84,6 +86,10 @@ function geminiConfigFile(): string {
 
 function antigravitlyMcpConfigFile(): string {
   return path.join(paseoHomeDir(), "plugin-data", "antigravitly", "mcp.json");
+}
+
+function gemConfigFile(): string {
+  return path.join(homedir(), ".gem", "mcp.json");
 }
 
 function paseoAssistantsFile(): string {
@@ -159,9 +165,10 @@ function detectPlatformInstalled(id: SyncPlatformId): boolean {
     case "antigravitly":
       return (
         existsSync(path.join(paseoHomeDir(), "plugin-data", "antigravitly")) ||
-        existsSync(path.join(paseoHomeDir(), "plugins", "antigravitly")) ||
-        Boolean(resolveExecutableOnHost("gem"))
+        existsSync(path.join(paseoHomeDir(), "plugins", "antigravitly"))
       );
+    case "gem":
+      return Boolean(resolveExecutableOnHost("gem")) || existsSync(path.join(home, ".gem"));
     case "codex":
       return Boolean(resolveExecutableOnHost("codex")) || existsSync(codexHomeDir());
     case "opencode":
@@ -195,6 +202,12 @@ function platformMeta(id: SyncPlatformId): {
       return {
         label: "Gemini (Antigravitly)",
         configPath: antigravitlyMcpConfigFile(),
+        mode: "bidirectional",
+      };
+    case "gem":
+      return {
+        label: "Gem CLI",
+        configPath: gemConfigFile(),
         mode: "bidirectional",
       };
     case "codex":
@@ -775,6 +788,7 @@ export class McpslySyncManager {
             discovered = readExternalFromAntigravity(meta.configPath);
             break;
           case "antigravitly":
+          case "gem":
             discovered = readExternalFromClaude(meta.configPath);
             break;
           case "codex":
@@ -894,6 +908,42 @@ export class McpslySyncManager {
   }
 
   /**
+   * Updates an existing MCP server (and optionally renames it) in canonical mcp.json
+   * and syncs the updated config across all enabled platforms.
+   */
+  async updateServer(input: UpdateMcpServerInput & { enabledByDefault?: boolean }): Promise<string> {
+    return this.runSerialized(async () => {
+      const cfg = await this.readConfig();
+      const canonicalPath = resolveConfigPath(cfg.configPath);
+      const nowUntil = Date.now() + SELF_WRITE_SUPPRESS_MS;
+      this.selfWriteUntil.set(path.resolve(canonicalPath), nowUntil);
+      for (const id of SYNC_PLATFORM_IDS) {
+        this.selfWriteUntil.set(path.resolve(platformMeta(id).configPath), nowUntil);
+      }
+
+      const updated = updateServerInMcpConfig(cfg.configPath, input);
+
+      if (updated.name !== updated.originalName) {
+        for (const id of SYNC_PLATFORM_IDS) {
+          this.removeServerFromPlatformConfig(id, platformMeta(id).configPath, updated.originalName);
+        }
+        this.store.renameServer(updated.originalName, updated.name);
+      }
+
+      if (typeof input.enabledByDefault === "boolean") {
+        const loaded = loadMcpConfig(cfg.configPath);
+        this.store.applyDefaultUpdates({ [updated.name]: input.enabledByDefault }, loaded.servers);
+      }
+
+      if (cfg.syncCliConfigs) {
+        await this.syncNowUnlocked();
+      }
+      this.onCatalogChanged();
+      return updated.name;
+    });
+  }
+
+  /**
    * Permanently removes an MCP server from canonical mcp.json, every installed CLI config,
    * Paseo Bot private MCP configs, and persisted state so watchers can never re-import it.
    */
@@ -938,7 +988,13 @@ export class McpslySyncManager {
   ): void {
     if (!existsSync(filePath)) return;
     try {
-      if (id === "pi" || id === "antigravity" || id === "antigravitly" || id === "claude") {
+      if (
+        id === "pi" ||
+        id === "antigravity" ||
+        id === "antigravitly" ||
+        id === "gem" ||
+        id === "claude"
+      ) {
         const doc = readJsonSafe<Record<string, unknown>>(filePath);
         if (!doc || typeof doc !== "object") return;
         const map = doc.mcpServers;
@@ -1062,7 +1118,7 @@ export class McpslySyncManager {
       return exported;
     }
 
-    if (id === "antigravitly") {
+    if (id === "antigravitly" || id === "gem") {
       const existing = readJsonSafe<Record<string, unknown>>(filePath) ?? {};
       const currentMap =
         existing.mcpServers && typeof existing.mcpServers === "object" && !Array.isArray(existing.mcpServers)

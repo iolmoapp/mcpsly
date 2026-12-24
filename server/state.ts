@@ -347,6 +347,54 @@ export class McpslyStateStore {
     this.save();
   }
 
+  renameServer(oldName: string, newName: string): void {
+    if (!oldName || !newName || oldName === newName) return;
+    let changed = false;
+    if (oldName in this.data.defaults) {
+      this.data.defaults[newName] = this.data.defaults[oldName]!;
+      delete this.data.defaults[oldName];
+      changed = true;
+    }
+    for (const map of Object.values(this.data.sessions)) {
+      if (oldName in map) {
+        map[newName] = map[oldName]!;
+        delete map[oldName];
+        changed = true;
+      }
+    }
+    for (const map of this.draftOverrides.values()) {
+      if (oldName in map) {
+        map[newName] = map[oldName]!;
+        delete map[oldName];
+      }
+    }
+    for (const map of this.appliedMaps.values()) {
+      if (oldName in map) {
+        map[newName] = map[oldName]!;
+        delete map[oldName];
+      }
+    }
+    if (this.data.sync) {
+      if (this.data.sync.knownServers.includes(oldName)) {
+        this.data.sync.knownServers = [
+          ...new Set(this.data.sync.knownServers.map((s) => (s === oldName ? newName : s))),
+        ].sort();
+        changed = true;
+      }
+      for (const [platformId, list] of Object.entries(this.data.sync.exportedByPlatform)) {
+        if (list.includes(oldName)) {
+          this.data.sync.exportedByPlatform[platformId] = [
+            ...new Set(list.map((s) => (s === oldName ? newName : s))),
+          ];
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      this.save();
+    }
+  }
+
   purgeServer(name: string): void {
     let changed = false;
     if (name in this.data.defaults) {

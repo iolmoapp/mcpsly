@@ -24,13 +24,16 @@ import {
   DEFAULT_CONFIG_PATH,
   deleteServerRpc,
   getListingAssetsRpc,
+  getServerConfigRpc,
   getSessionStateRpc,
   getSyncStatusRpc,
   mcpslySettings,
+  reconnectServerRpc,
   runSyncRpc,
   setServersRpc,
   stateChangesSub,
   type SyncPlatformId,
+  updateServerRpc,
 } from "../shared/contracts";
 import { setMcpslyIconUri } from "./draft-pill";
 import { setCachedTheme } from "./theme-store";
@@ -126,8 +129,30 @@ function parseArgsInput(raw: string): string[] {
   return args;
 }
 
+function formatHeaderLines(headers?: Record<string, string>): string {
+  if (!headers) return "";
+  return Object.entries(headers)
+    .map(([k, v]) => `${k}: ${v}`)
+    .join("\n");
+}
+
+function formatEnvLines(env?: Record<string, string>): string {
+  if (!env) return "";
+  return Object.entries(env)
+    .map(([k, v]) => `${k}=${v}`)
+    .join("\n");
+}
+
+function formatArgsInput(args?: string[]): string {
+  if (!args || args.length === 0) return "";
+  return args
+    .map((a) => (/[\s"'\\]/.test(a) ? JSON.stringify(a) : a))
+    .join(" ");
+}
+
 const PROVIDER_BADGES = [
   { label: "Antigravity", detail: "Paseo ACP + agy CLI sync" },
+  { label: "Gem CLI", detail: "~/.gem/mcp.json sync" },
   { label: "Pi", detail: "Paseo session + pi CLI sync" },
   { label: "OpenCode", detail: "Paseo v2 + opencode CLI sync" },
   { label: "Codex", detail: "Paseo session + codex CLI sync" },
@@ -147,12 +172,17 @@ export function McpslySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const fetchSyncStatus = useRpc(getSyncStatusRpc);
   const triggerSync = useRpc(runSyncRpc);
   const createServer = useRpc(createServerRpc);
+  const fetchServerConfig = useRpc(getServerConfigRpc);
+  const updateServer = useRpc(updateServerRpc);
+  const reconnectServer = useRpc(reconnectServerRpc);
   const deleteServer = useRpc(deleteServerRpc);
   const toast = useToast();
 
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [draftPath, setDraftPath] = useState(DEFAULT_CONFIG_PATH);
-  const [addModalOpen, setAddModalOpen] = useState(false);
+  const [editorModalOpen, setEditorModalOpen] = useState(false);
+  const [editingOriginalName, setEditingOriginalName] = useState<string | null>(null);
+  const [loadingServerConfig, setLoadingServerConfig] = useState(false);
   const [newName, setNewName] = useState("");
   const [newTransport, setNewTransport] = useState<TransportChoice>("http");
   const [newUrl, setNewUrl] = useState("");
@@ -162,7 +192,8 @@ export function McpslySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const [newEnv, setNewEnv] = useState("");
   const [newDescription, setNewDescription] = useState("");
   const [newEnabledByDefault, setNewEnabledByDefault] = useState(true);
-  const [createError, setCreateError] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [reconnectingName, setReconnectingName] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
@@ -235,7 +266,9 @@ export function McpslySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     },
   });
 
-  const resetAddForm = useCallback(() => {
+  const resetForm = useCallback(() => {
+    setEditingOriginalName(null);
+    setLoadingServerConfig(false);
     setNewName("");
     setNewTransport("http");
     setNewUrl("");
@@ -245,46 +278,126 @@ export function McpslySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     setNewEnv("");
     setNewDescription("");
     setNewEnabledByDefault(true);
-    setCreateError(null);
+    setFormError(null);
   }, []);
 
-  const createMutation = useMutation({
+  const openAddModal = useCallback(() => {
+    resetForm();
+    setEditorModalOpen(true);
+  }, [resetForm]);
+
+  const openEditModal = useCallback(
+    async (serverName: string) => {
+      setEditingOriginalName(serverName);
+      setNewName(serverName);
+      setFormError(null);
+      setLoadingServerConfig(true);
+      setEditorModalOpen(true);
+      try {
+        const cfg = await fetchServerConfig({ name: serverName });
+        setNewName(cfg.name);
+        setNewTransport(cfg.transport);
+        setNewUrl(cfg.url ?? "");
+        setNewHeaders(formatHeaderLines(cfg.headers));
+        setNewCommand(cfg.command ?? "");
+        setNewArgs(formatArgsInput(cfg.args));
+        setNewEnv(formatEnvLines(cfg.env));
+        setNewDescription(cfg.description ?? "");
+        setNewEnabledByDefault(cfg.defaultEnabled);
+      } catch (err) {
+        setFormError(err instanceof Error ? err.message : "Failed to load MCP server config");
+      } finally {
+        setLoadingServerConfig(false);
+      }
+    },
+    [fetchServerConfig],
+  );
+
+  const saveServerMutation = useMutation({
     mutationFn: async () => {
       const name = newName.trim();
       const description = newDescription.trim() || undefined;
-      if (newTransport === "http" || newTransport === "sse") {
-        const headers = parseHeaderLines(newHeaders);
-        return createServer({
-          name,
-          transport: newTransport,
-          url: newUrl.trim(),
-          ...(Object.keys(headers).length > 0 ? { headers } : {}),
-          ...(description ? { description } : {}),
-          enabledByDefault: newEnabledByDefault,
+      const base =
+        newTransport === "http" || newTransport === "sse"
+          ? {
+              name,
+              transport: newTransport,
+              url: newUrl.trim(),
+              headers: parseHeaderLines(newHeaders),
+              ...(description ? { description } : {}),
+              enabledByDefault: newEnabledByDefault,
+            }
+          : {
+              name,
+              transport: "stdio" as const,
+              command: newCommand.trim(),
+              args: parseArgsInput(newArgs),
+              env: parseEnvLines(newEnv),
+              ...(description ? { description } : {}),
+              enabledByDefault: newEnabledByDefault,
+            };
+
+      if (editingOriginalName) {
+        return updateServer({
+          originalName: editingOriginalName,
+          ...base,
         });
       }
-      const args = parseArgsInput(newArgs);
-      const env = parseEnvLines(newEnv);
-      return createServer({
-        name,
-        transport: "stdio",
-        command: newCommand.trim(),
-        ...(args.length > 0 ? { args } : {}),
-        ...(Object.keys(env).length > 0 ? { env } : {}),
-        ...(description ? { description } : {}),
-        enabledByDefault: newEnabledByDefault,
-      });
+      return createServer(base);
     },
     onSuccess: (nextData) => {
-      const addedName = newName.trim();
+      const savedName = newName.trim();
+      const wasEdit = Boolean(editingOriginalName);
       queryClient.setQueryData(["mcpsly", "global"], nextData);
       void queryClient.invalidateQueries({ queryKey: ["mcpsly", "sync"] });
-      setAddModalOpen(false);
-      resetAddForm();
-      toast.show(`Added "${addedName}" and synced across platforms`, { variant: "success" });
+      setEditorModalOpen(false);
+      resetForm();
+      toast.show(
+        wasEdit
+          ? `Updated "${savedName}" and synced across platforms`
+          : `Added "${savedName}" and synced across platforms`,
+        { variant: "success" },
+      );
     },
     onError: (err) => {
-      setCreateError(err instanceof Error ? err.message : "Failed to add MCP server");
+      setFormError(
+        err instanceof Error
+          ? err.message
+          : editingOriginalName
+            ? "Failed to update MCP server"
+            : "Failed to add MCP server",
+      );
+    },
+  });
+
+  const reconnectMutation = useMutation({
+    mutationFn: async (name: string) => {
+      setReconnectingName(name);
+      return reconnectServer({ name });
+    },
+    onSuccess: (result) => {
+      queryClient.setQueryData(["mcpsly", "global"], result.state);
+      void queryClient.invalidateQueries({ queryKey: ["mcpsly", "sync"] });
+      const parts: string[] = [result.message];
+      if (result.reloadedSessions > 0) {
+        parts.push(
+          `reloaded ${result.reloadedSessions} session${result.reloadedSessions === 1 ? "" : "s"}`,
+        );
+      }
+      if (result.queuedSessions > 0) {
+        parts.push(`${result.queuedSessions} queued after turn`);
+      }
+      if (result.ok) {
+        toast.show(`${result.name}: ${parts.join(" · ")}`, { variant: "success" });
+      } else {
+        toast.error(`${result.name}: ${parts.join(" · ")}`);
+      }
+    },
+    onError: (err, name) => {
+      toast.error(`${name}: ${err instanceof Error ? err.message : "Reconnect failed"}`);
+    },
+    onSettled: () => {
+      setReconnectingName(null);
     },
   });
 
@@ -401,9 +514,9 @@ export function McpslySettingsScreen({ theme, layout }: PluginSurfaceProps) {
       rowControls: {
         flexDirection: "row" as const,
         alignItems: "center" as const,
-        gap: 10,
+        gap: 6,
       },
-      trashBtn: {
+      iconBtn: {
         width: 28,
         height: 28,
         borderRadius: 7,
@@ -674,7 +787,7 @@ export function McpslySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         <SettingsCard>
           <SettingsSwitch
             label="Bidirectional sync across terminal CLIs & Bots"
-            hint="Keeps standalone Pi, OpenCode, Antigravity, Codex, and Claude Code CLIs in sync with General Settings defaults, and imports any MCP added in any CLI or Paseo Bot while isolating per-session Paseo switches."
+            hint="Keeps standalone Pi, OpenCode, Antigravity, Gem, Codex, and Claude Code CLIs in sync with General Settings defaults, and imports any MCP added in any CLI or Paseo Bot while isolating per-session Paseo switches."
             value={settingsValues?.syncCliConfigs ?? true}
             onValueChange={(next) => void toggleSyncCliConfigs(next)}
             disabled={settings.status !== "ready" || settings.saving}
@@ -714,10 +827,7 @@ export function McpslySettingsScreen({ theme, layout }: PluginSurfaceProps) {
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Add a new shared MCP server"
-              onPress={() => {
-                setCreateError(null);
-                setAddModalOpen(true);
-              }}
+              onPress={openAddModal}
               style={({ pressed }) => [
                 styles.actionBtn,
                 styles.actionBtnPrimary,
@@ -775,6 +885,7 @@ export function McpslySettingsScreen({ theme, layout }: PluginSurfaceProps) {
             servers.map((server) => {
               const authNote = server.authReady ? "" : " · auth missing";
               const hint = `${server.transport.toUpperCase()} · ${server.description || server.target}${authNote}`;
+              const isReconnecting = reconnectingName === server.name;
               return (
                 <SettingsRow key={server.name} label={server.name} hint={hint}>
                   <View style={styles.rowControls}>
@@ -786,6 +897,42 @@ export function McpslySettingsScreen({ theme, layout }: PluginSurfaceProps) {
                     />
                     <Pressable
                       accessibilityRole="button"
+                      accessibilityLabel={`Reconnect ${server.name}`}
+                      disabled={Boolean(reconnectingName)}
+                      onPress={() => reconnectMutation.mutate(server.name)}
+                      hitSlop={6}
+                      style={({ pressed }) => [
+                        styles.iconBtn,
+                        {
+                          opacity:
+                            reconnectingName && !isReconnecting ? 0.45 : pressed ? 0.7 : 1,
+                        },
+                      ]}
+                    >
+                      {isReconnecting ? (
+                        <ActivityIndicator size="small" color={colors.accent} />
+                      ) : (
+                        <Icon
+                          name="RefreshCw"
+                          size={14}
+                          color={server.authReady ? colors.foregroundMuted : colors.statusWarning}
+                        />
+                      )}
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`Edit ${server.name}`}
+                      onPress={() => void openEditModal(server.name)}
+                      hitSlop={6}
+                      style={({ pressed }) => [
+                        styles.iconBtn,
+                        { opacity: pressed ? 0.7 : 1 },
+                      ]}
+                    >
+                      <Icon name="Pencil" size={14} color={colors.foregroundMuted} />
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
                       accessibilityLabel={`Delete ${server.name} from everywhere`}
                       onPress={() => {
                         setDeleteError(null);
@@ -793,7 +940,7 @@ export function McpslySettingsScreen({ theme, layout }: PluginSurfaceProps) {
                       }}
                       hitSlop={6}
                       style={({ pressed }) => [
-                        styles.trashBtn,
+                        styles.iconBtn,
                         { opacity: pressed ? 0.7 : 1 },
                       ]}
                     >
@@ -896,238 +1043,266 @@ export function McpslySettingsScreen({ theme, layout }: PluginSurfaceProps) {
       ) : null}
 
       <Modal
-        open={addModalOpen}
+        open={editorModalOpen}
         onOpenChange={(open) => {
-          if (!createMutation.isPending) {
-            setAddModalOpen(open);
-            if (!open) setCreateError(null);
+          if (!saveServerMutation.isPending) {
+            setEditorModalOpen(open);
+            if (!open) resetForm();
           }
         }}
-        title="Add new shared MCP server"
-        icon={<Icon name="Plug" size={16} color={colors.accent} />}
+        title={
+          editingOriginalName
+            ? `Edit MCP server: ${editingOriginalName}`
+            : "Add new shared MCP server"
+        }
+        icon={
+          <Icon
+            name={editingOriginalName ? "Pencil" : "Plug"}
+            size={16}
+            color={colors.accent}
+          />
+        }
       >
         <Modal.Content>
-          <View style={styles.fieldGroup}>
-            <Text style={styles.fieldLabel}>Transport</Text>
-            <View style={styles.pills}>
-              {TRANSPORT_OPTIONS.map((opt) => {
-                const active = newTransport === opt.value;
-                return (
-                  <Pressable
-                    key={opt.value}
-                    accessibilityRole="button"
-                    accessibilityLabel={`Select ${opt.label} transport`}
-                    onPress={() => {
-                      setNewTransport(opt.value);
-                      if (createError) setCreateError(null);
-                    }}
-                    style={({ pressed }) => [
-                      styles.pill,
-                      active ? styles.pillActive : null,
-                      { opacity: pressed ? 0.8 : 1 },
-                    ]}
-                  >
-                    <Text style={[styles.pillText, active ? styles.pillTextActive : null]}>
-                      {opt.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
+          {loadingServerConfig ? (
+            <View style={{ padding: 28, alignItems: "center", gap: 10 }}>
+              <ActivityIndicator color={colors.accent} />
+              <Text style={styles.fieldHint}>Loading server configuration…</Text>
             </View>
-          </View>
-
-          <View style={styles.fieldGroup}>
-            <Text style={styles.fieldLabel}>Server name</Text>
-            <TextInput
-              value={newName}
-              onChangeText={(text) => {
-                setNewName(text);
-                if (createError) setCreateError(null);
-              }}
-              placeholder="e.g. linear or postgres"
-              placeholderTextColor={colors.foregroundMuted}
-              autoCapitalize="none"
-              autoCorrect={false}
-              style={styles.modalInput}
-            />
-            <Text style={styles.fieldHint}>
-              Letters, digits, "_" or "-". Saved to{" "}
-              {stateQuery.data?.configPath ?? DEFAULT_CONFIG_PATH} and synced everywhere.
-            </Text>
-          </View>
-
-          {newTransport === "http" || newTransport === "sse" ? (
-            <>
-              <View style={styles.fieldGroup}>
-                <Text style={styles.fieldLabel}>Server URL</Text>
-                <TextInput
-                  value={newUrl}
-                  onChangeText={(text) => {
-                    setNewUrl(text);
-                    if (createError) setCreateError(null);
-                  }}
-                  placeholder="https://api.example.com/mcp"
-                  placeholderTextColor={colors.foregroundMuted}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  style={styles.modalInput}
-                />
-              </View>
-
-              <View style={styles.fieldGroup}>
-                <Text style={styles.fieldLabel}>Headers (optional)</Text>
-                <TextInput
-                  value={newHeaders}
-                  onChangeText={(text) => {
-                    setNewHeaders(text);
-                    if (createError) setCreateError(null);
-                  }}
-                  placeholder={"Authorization: Bearer ${API_TOKEN}\nX-Org: acme"}
-                  placeholderTextColor={colors.foregroundMuted}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  multiline
-                  numberOfLines={3}
-                  style={[styles.modalInput, styles.modalTextarea]}
-                />
-                <Text style={styles.fieldHint}>
-                  One "Header-Name: value" per line. Supports ${"{ENV_VAR}"} and !command headers.
-                </Text>
-              </View>
-            </>
           ) : (
             <>
               <View style={styles.fieldGroup}>
-                <Text style={styles.fieldLabel}>Command</Text>
-                <TextInput
-                  value={newCommand}
-                  onChangeText={(text) => {
-                    setNewCommand(text);
-                    if (createError) setCreateError(null);
-                  }}
-                  placeholder="e.g. npx or /usr/local/bin/node"
-                  placeholderTextColor={colors.foregroundMuted}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  style={styles.modalInput}
-                />
+                <Text style={styles.fieldLabel}>Transport</Text>
+                <View style={styles.pills}>
+                  {TRANSPORT_OPTIONS.map((opt) => {
+                    const active = newTransport === opt.value;
+                    return (
+                      <Pressable
+                        key={opt.value}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Select ${opt.label} transport`}
+                        onPress={() => {
+                          setNewTransport(opt.value);
+                          if (formError) setFormError(null);
+                        }}
+                        style={({ pressed }) => [
+                          styles.pill,
+                          active ? styles.pillActive : null,
+                          { opacity: pressed ? 0.8 : 1 },
+                        ]}
+                      >
+                        <Text style={[styles.pillText, active ? styles.pillTextActive : null]}>
+                          {opt.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
               </View>
 
               <View style={styles.fieldGroup}>
-                <Text style={styles.fieldLabel}>Arguments (optional)</Text>
+                <Text style={styles.fieldLabel}>Server name</Text>
                 <TextInput
-                  value={newArgs}
+                  value={newName}
                   onChangeText={(text) => {
-                    setNewArgs(text);
-                    if (createError) setCreateError(null);
+                    setNewName(text);
+                    if (formError) setFormError(null);
                   }}
-                  placeholder="-y @modelcontextprotocol/server-filesystem /path"
+                  placeholder="e.g. linear or postgres"
                   placeholderTextColor={colors.foregroundMuted}
                   autoCapitalize="none"
                   autoCorrect={false}
-                  multiline
-                  numberOfLines={2}
                   style={styles.modalInput}
                 />
                 <Text style={styles.fieldHint}>
-                  Space-separated (quotes supported) or one argument per line.
+                  Letters, digits, "_" or "-". Saved to{" "}
+                  {stateQuery.data?.configPath ?? DEFAULT_CONFIG_PATH} and synced everywhere.
                 </Text>
               </View>
 
+              {newTransport === "http" || newTransport === "sse" ? (
+                <>
+                  <View style={styles.fieldGroup}>
+                    <Text style={styles.fieldLabel}>Server URL</Text>
+                    <TextInput
+                      value={newUrl}
+                      onChangeText={(text) => {
+                        setNewUrl(text);
+                        if (formError) setFormError(null);
+                      }}
+                      placeholder="https://api.example.com/mcp"
+                      placeholderTextColor={colors.foregroundMuted}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      style={styles.modalInput}
+                    />
+                  </View>
+
+                  <View style={styles.fieldGroup}>
+                    <Text style={styles.fieldLabel}>Headers (optional)</Text>
+                    <TextInput
+                      value={newHeaders}
+                      onChangeText={(text) => {
+                        setNewHeaders(text);
+                        if (formError) setFormError(null);
+                      }}
+                      placeholder={"Authorization: Bearer ${API_TOKEN}\nX-Org: acme"}
+                      placeholderTextColor={colors.foregroundMuted}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      multiline
+                      numberOfLines={3}
+                      style={[styles.modalInput, styles.modalTextarea]}
+                    />
+                    <Text style={styles.fieldHint}>
+                      One "Header-Name: value" per line. Supports ${"{ENV_VAR}"} and !command
+                      headers.
+                    </Text>
+                  </View>
+                </>
+              ) : (
+                <>
+                  <View style={styles.fieldGroup}>
+                    <Text style={styles.fieldLabel}>Command</Text>
+                    <TextInput
+                      value={newCommand}
+                      onChangeText={(text) => {
+                        setNewCommand(text);
+                        if (formError) setFormError(null);
+                      }}
+                      placeholder="e.g. npx or /usr/local/bin/node"
+                      placeholderTextColor={colors.foregroundMuted}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      style={styles.modalInput}
+                    />
+                  </View>
+
+                  <View style={styles.fieldGroup}>
+                    <Text style={styles.fieldLabel}>Arguments (optional)</Text>
+                    <TextInput
+                      value={newArgs}
+                      onChangeText={(text) => {
+                        setNewArgs(text);
+                        if (formError) setFormError(null);
+                      }}
+                      placeholder="-y @modelcontextprotocol/server-filesystem /path"
+                      placeholderTextColor={colors.foregroundMuted}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      multiline
+                      numberOfLines={2}
+                      style={styles.modalInput}
+                    />
+                    <Text style={styles.fieldHint}>
+                      Space-separated (quotes supported) or one argument per line.
+                    </Text>
+                  </View>
+
+                  <View style={styles.fieldGroup}>
+                    <Text style={styles.fieldLabel}>Environment variables (optional)</Text>
+                    <TextInput
+                      value={newEnv}
+                      onChangeText={(text) => {
+                        setNewEnv(text);
+                        if (formError) setFormError(null);
+                      }}
+                      placeholder={"DATABASE_URL=postgres://...\nLOG_LEVEL=info"}
+                      placeholderTextColor={colors.foregroundMuted}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      multiline
+                      numberOfLines={3}
+                      style={[styles.modalInput, styles.modalTextarea]}
+                    />
+                    <Text style={styles.fieldHint}>One "KEY=value" per line.</Text>
+                  </View>
+                </>
+              )}
+
               <View style={styles.fieldGroup}>
-                <Text style={styles.fieldLabel}>Environment variables (optional)</Text>
+                <Text style={styles.fieldLabel}>Description (optional)</Text>
                 <TextInput
-                  value={newEnv}
-                  onChangeText={(text) => {
-                    setNewEnv(text);
-                    if (createError) setCreateError(null);
-                  }}
-                  placeholder={"DATABASE_URL=postgres://...\nLOG_LEVEL=info"}
+                  value={newDescription}
+                  onChangeText={setNewDescription}
+                  placeholder="Short note shown in Settings and the MCPsly pill"
                   placeholderTextColor={colors.foregroundMuted}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  multiline
-                  numberOfLines={3}
-                  style={[styles.modalInput, styles.modalTextarea]}
+                  style={styles.modalInput}
                 />
-                <Text style={styles.fieldHint}>One "KEY=value" per line.</Text>
+              </View>
+
+              <View style={styles.modalToggleRow}>
+                <View style={{ flex: 1, gap: 2 }}>
+                  <Text style={styles.fieldLabel}>Enable by default</Text>
+                  <Text style={styles.fieldHint}>
+                    Immediately sync across all enabled CLIs, Bots, and new Paseo sessions.
+                  </Text>
+                </View>
+                <ToggleSwitch
+                  value={newEnabledByDefault}
+                  onValueChange={setNewEnabledByDefault}
+                  accessibilityLabel="Enable MCP server by default"
+                  theme={theme}
+                />
+              </View>
+
+              {formError ? <Text style={styles.modalError}>{formError}</Text> : null}
+
+              <View style={styles.modalActions}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Cancel editing MCP server"
+                  disabled={saveServerMutation.isPending}
+                  onPress={() => {
+                    setEditorModalOpen(false);
+                    resetForm();
+                  }}
+                  style={({ pressed }) => [styles.modalBtn, { opacity: pressed ? 0.75 : 1 }]}
+                >
+                  <Text style={styles.actionBtnText}>Cancel</Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={
+                    editingOriginalName ? "Save and sync MCP server" : "Add and sync MCP server"
+                  }
+                  disabled={
+                    saveServerMutation.isPending ||
+                    !newName.trim() ||
+                    (newTransport === "stdio" ? !newCommand.trim() : !newUrl.trim())
+                  }
+                  onPress={() => {
+                    setFormError(null);
+                    saveServerMutation.mutate();
+                  }}
+                  style={({ pressed }) => [
+                    styles.modalBtn,
+                    styles.actionBtnPrimary,
+                    {
+                      opacity:
+                        saveServerMutation.isPending ||
+                        !newName.trim() ||
+                        (newTransport === "stdio" ? !newCommand.trim() : !newUrl.trim())
+                          ? 0.45
+                          : pressed
+                            ? 0.8
+                            : 1,
+                    },
+                  ]}
+                >
+                  <Text style={styles.actionBtnPrimaryText}>
+                    {saveServerMutation.isPending
+                      ? editingOriginalName
+                        ? "Saving…"
+                        : "Adding…"
+                      : editingOriginalName
+                        ? "Save & sync"
+                        : "Add & sync"}
+                  </Text>
+                </Pressable>
               </View>
             </>
           )}
-
-          <View style={styles.fieldGroup}>
-            <Text style={styles.fieldLabel}>Description (optional)</Text>
-            <TextInput
-              value={newDescription}
-              onChangeText={setNewDescription}
-              placeholder="Short note shown in Settings and the MCPsly pill"
-              placeholderTextColor={colors.foregroundMuted}
-              style={styles.modalInput}
-            />
-          </View>
-
-          <View style={styles.modalToggleRow}>
-            <View style={{ flex: 1, gap: 2 }}>
-              <Text style={styles.fieldLabel}>Enable by default</Text>
-              <Text style={styles.fieldHint}>
-                Immediately sync across all enabled CLIs, Bots, and new Paseo sessions.
-              </Text>
-            </View>
-            <ToggleSwitch
-              value={newEnabledByDefault}
-              onValueChange={setNewEnabledByDefault}
-              accessibilityLabel="Enable new MCP server by default"
-              theme={theme}
-            />
-          </View>
-
-          {createError ? <Text style={styles.modalError}>{createError}</Text> : null}
-
-          <View style={styles.modalActions}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Cancel adding MCP server"
-              disabled={createMutation.isPending}
-              onPress={() => {
-                setAddModalOpen(false);
-                setCreateError(null);
-              }}
-              style={({ pressed }) => [styles.modalBtn, { opacity: pressed ? 0.75 : 1 }]}
-            >
-              <Text style={styles.actionBtnText}>Cancel</Text>
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Add and sync MCP server"
-              disabled={
-                createMutation.isPending ||
-                !newName.trim() ||
-                (newTransport === "stdio" ? !newCommand.trim() : !newUrl.trim())
-              }
-              onPress={() => {
-                setCreateError(null);
-                createMutation.mutate();
-              }}
-              style={({ pressed }) => [
-                styles.modalBtn,
-                styles.actionBtnPrimary,
-                {
-                  opacity:
-                    createMutation.isPending ||
-                    !newName.trim() ||
-                    (newTransport === "stdio" ? !newCommand.trim() : !newUrl.trim())
-                      ? 0.45
-                      : pressed
-                        ? 0.8
-                        : 1,
-                },
-              ]}
-            >
-              <Text style={styles.actionBtnPrimaryText}>
-                {createMutation.isPending ? "Adding…" : "Add & sync"}
-              </Text>
-            </Pressable>
-          </View>
         </Modal.Content>
       </Modal>
 
@@ -1148,7 +1323,7 @@ export function McpslySettingsScreen({ theme, layout }: PluginSurfaceProps) {
           </Text>
           <Text style={styles.modalMutedText}>
             This removes it from {stateQuery.data?.configPath ?? DEFAULT_CONFIG_PATH} and deletes
-            its entry from Pi, Antigravity, Codex, OpenCode, Claude Code, and Paseo Bots. This
+            its entry from Pi, Antigravity, Gem, Codex, OpenCode, Claude Code, and Paseo Bots. This
             cannot be undone.
           </Text>
 

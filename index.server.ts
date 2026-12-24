@@ -6,7 +6,7 @@ import type {
 
 type PaseoApi = PluginHookContext["paseo"];
 import { getListingAssets } from "./server/assets";
-import { inspectServerAuth, prepareLaunchServer } from "./server/auth";
+import { inspectServerAuth, prepareLaunchServer, probeMcpServer } from "./server/auth";
 import { loadMcpConfig } from "./server/config";
 import { cleanupSessionIsolationDir, prepareSessionIsolation } from "./server/isolation";
 import { McpslyStateStore } from "./server/state";
@@ -16,14 +16,17 @@ import {
   DEFAULT_CONFIG_PATH,
   deleteServerRpc,
   getListingAssetsRpc,
+  getServerConfigRpc,
   getSessionStateRpc,
   getSyncStatusRpc,
   mcpslySettings,
+  reconnectServerRpc,
   reloadSessionRpc,
   runSyncRpc,
   type SessionStatePayload,
   setServersRpc,
   stateChangesSub,
+  updateServerRpc,
 } from "./shared/contracts";
 
 const RELOAD_DEBOUNCE_MS = 650;
@@ -346,6 +349,90 @@ export default function contribute(server: PluginServerContext) {
   server.handle(createServerRpc, async (input) => {
     await syncManager.createServer(input);
     return buildStatePayload({});
+  });
+
+  server.handle(getServerConfigRpc, async ({ name }) => {
+    const runtime = await readRuntimeSettings();
+    const loaded = loadMcpConfig(runtime.configPath);
+    const entry = loaded.servers.find((s) => s.name === name);
+    if (!entry) {
+      throw new Error(`MCP server "${name}" was not found.`);
+    }
+    const { authKind, authReady } = inspectServerAuth(entry);
+    return {
+      name: entry.name,
+      transport: entry.transport,
+      ...(entry.url ? { url: entry.url } : {}),
+      ...(entry.headers ? { headers: entry.headers } : {}),
+      ...(entry.command ? { command: entry.command } : {}),
+      ...(entry.args ? { args: entry.args } : {}),
+      ...(entry.env ? { env: entry.env } : {}),
+      ...(entry.description ? { description: entry.description } : {}),
+      defaultEnabled: store.resolveDefault(entry),
+      authKind,
+      authReady,
+    };
+  });
+
+  server.handle(updateServerRpc, async (input) => {
+    await syncManager.updateServer(input);
+    return buildStatePayload({});
+  });
+
+  server.handle(reconnectServerRpc, async ({ name }, { paseo }) => {
+    const runtime = await readRuntimeSettings();
+    const loaded = loadMcpConfig(runtime.configPath);
+    const entry = loaded.servers.find((s) => s.name === name);
+    if (!entry) {
+      throw new Error(`MCP server "${name}" was not found.`);
+    }
+
+    const probe = await probeMcpServer(entry);
+    const { authKind, authReady } = inspectServerAuth(entry);
+
+    if (runtime.syncCliConfigs) {
+      await syncManager.syncNow().catch((err) => {
+        console.warn("[mcpsly] Sync during reconnect failed:", err);
+      });
+    }
+
+    let reloadedSessions = 0;
+    let queuedSessions = 0;
+    const listed = await paseo.agents.list({ scope: "active" }).catch(() => null);
+    const entries = listed?.entries ?? [];
+    for (const item of entries) {
+      const agent = item.agent;
+      if (!agent || agent.archivedAt || agent.status === "closed") continue;
+      if (SKIPPED_PROVIDERS.has(agent.provider)) continue;
+      const desiredMap = store.resolveMap({ agentId: agent.id }, loaded.servers);
+      if (!desiredMap[entry.name]) continue;
+
+      const isBusy =
+        Boolean(agent.activeTurn) ||
+        agent.status === "running" ||
+        agent.status === "initializing";
+      if (isBusy) {
+        store.setPendingAfterTurn(agent.id, true);
+        queuedSessions += 1;
+      } else {
+        await applySessionReload(paseo, agent.id, false);
+        reloadedSessions += 1;
+      }
+    }
+
+    store.emit(null);
+    const state = await buildStatePayload({});
+    return {
+      name: entry.name,
+      ok: probe.ok,
+      toolCount: probe.toolCount,
+      authKind,
+      authReady,
+      reloadedSessions,
+      queuedSessions,
+      message: probe.message,
+      state,
+    };
   });
 
   server.handle(deleteServerRpc, async ({ name }) => {
