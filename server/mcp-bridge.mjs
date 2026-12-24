@@ -117,10 +117,13 @@ function findOAuthRecord(name, url) {
     );
     if (found) return { key: found[0], entry: found[1] };
   }
-  const byUrl = Object.entries(store).find(
-    ([key, entry]) => !key.startsWith("__") && entry?.serverUrl === url,
-  );
-  return byUrl ? { key: byUrl[0], entry: byUrl[1] } : undefined;
+  if (!name.includes("-")) {
+    const byUrl = Object.entries(store).find(
+      ([key, entry]) => !key.startsWith("__") && entry?.serverUrl === url,
+    );
+    if (byUrl) return { key: byUrl[0], entry: byUrl[1] };
+  }
+  return undefined;
 }
 
 function resolveTokenEndpoint(entry, serverUrl) {
@@ -174,6 +177,20 @@ async function resolveOAuthToken(serverCfg, forceRefresh) {
       signal: controller.signal,
     });
     if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      if (res.status === 400 && /invalid_grant|invalid_token/i.test(errText)) {
+        try {
+          const latestStore = readJsonSafe(mcpAuthPath);
+          if (latestStore && latestStore[key]) {
+            delete latestStore[key].tokens;
+            delete latestStore[key].tokensExpireAt;
+            writeJsonAtomic(mcpAuthPath, latestStore);
+          }
+        } catch {
+          // Best-effort cleanup of revoked tokens.
+        }
+        throw new Error("OAuth token expired or revoked — reconnect this server in MCPsly Settings");
+      }
       if (access) return access;
       throw new Error(`OAuth token refresh failed (${res.status})`);
     }

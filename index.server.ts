@@ -6,7 +6,13 @@ import type {
 
 type PaseoApi = PluginHookContext["paseo"];
 import { getListingAssets } from "./server/assets";
-import { inspectServerAuth, prepareLaunchServer, probeMcpServer } from "./server/auth";
+import {
+  closeAllOAuthListeners,
+  inspectServerAuth,
+  prepareLaunchServer,
+  probeMcpServer,
+  startInteractiveOAuthSignIn,
+} from "./server/auth";
 import { loadMcpConfig } from "./server/config";
 import { cleanupSessionIsolationDir, prepareSessionIsolation } from "./server/isolation";
 import { McpslyStateStore } from "./server/state";
@@ -387,8 +393,68 @@ export default function contribute(server: PluginServerContext) {
       throw new Error(`MCP server "${name}" was not found.`);
     }
 
+    const reloadMatchingSessions = async () => {
+      let reloadedSessions = 0;
+      let queuedSessions = 0;
+      const listed = await paseo.agents.list({ scope: "active" }).catch(() => null);
+      const entries = listed?.entries ?? [];
+      for (const item of entries) {
+        const agent = item.agent;
+        if (!agent || agent.archivedAt || agent.status === "closed") continue;
+        if (SKIPPED_PROVIDERS.has(agent.provider)) continue;
+        const desiredMap = store.resolveMap({ agentId: agent.id }, loaded.servers);
+        if (!desiredMap[entry.name]) continue;
+
+        const isBusy =
+          Boolean(agent.activeTurn) ||
+          agent.status === "running" ||
+          agent.status === "initializing";
+        if (isBusy) {
+          store.setPendingAfterTurn(agent.id, true);
+          queuedSessions += 1;
+        } else {
+          await applySessionReload(paseo, agent.id, false);
+          reloadedSessions += 1;
+        }
+      }
+      return { reloadedSessions, queuedSessions };
+    };
+
     const probe = await probeMcpServer(entry);
     const { authKind, authReady } = inspectServerAuth(entry);
+
+    // If OAuth credentials are missing or rejected (401/403/invalid_grant), launch interactive browser OAuth sign-in.
+    const needsOAuthSignIn =
+      !probe.ok &&
+      entry.transport !== "stdio" &&
+      (authKind === "oauth" || Boolean(entry.oauth) || /401|403|auth/i.test(probe.message));
+
+    if (needsOAuthSignIn) {
+      const oauthFlow = await startInteractiveOAuthSignIn(entry, async () => {
+        if (runtime.syncCliConfigs) {
+          await syncManager.syncNow().catch(() => undefined);
+        }
+        await reloadMatchingSessions();
+        store.emit(null);
+      }).catch(() => null);
+
+      if (oauthFlow?.authUrl) {
+        store.emit(null);
+        const state = await buildStatePayload({});
+        return {
+          name: entry.name,
+          ok: false,
+          toolCount: null,
+          authKind,
+          authReady,
+          authUrl: oauthFlow.authUrl,
+          reloadedSessions: 0,
+          queuedSessions: 0,
+          message: "Complete OAuth sign-in in your browser",
+          state,
+        };
+      }
+    }
 
     if (runtime.syncCliConfigs) {
       await syncManager.syncNow().catch((err) => {
@@ -396,29 +462,7 @@ export default function contribute(server: PluginServerContext) {
       });
     }
 
-    let reloadedSessions = 0;
-    let queuedSessions = 0;
-    const listed = await paseo.agents.list({ scope: "active" }).catch(() => null);
-    const entries = listed?.entries ?? [];
-    for (const item of entries) {
-      const agent = item.agent;
-      if (!agent || agent.archivedAt || agent.status === "closed") continue;
-      if (SKIPPED_PROVIDERS.has(agent.provider)) continue;
-      const desiredMap = store.resolveMap({ agentId: agent.id }, loaded.servers);
-      if (!desiredMap[entry.name]) continue;
-
-      const isBusy =
-        Boolean(agent.activeTurn) ||
-        agent.status === "running" ||
-        agent.status === "initializing";
-      if (isBusy) {
-        store.setPendingAfterTurn(agent.id, true);
-        queuedSessions += 1;
-      } else {
-        await applySessionReload(paseo, agent.id, false);
-        reloadedSessions += 1;
-      }
-    }
+    const { reloadedSessions, queuedSessions } = await reloadMatchingSessions();
 
     store.emit(null);
     const state = await buildStatePayload({});
@@ -469,6 +513,7 @@ export default function contribute(server: PluginServerContext) {
       clearTimeout(timer);
     }
     debounceTimers.clear();
+    closeAllOAuthListeners();
     syncManager.stopWatchers();
     removeSettingsSub();
     removeOpenHook();

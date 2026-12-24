@@ -1,5 +1,7 @@
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, renameSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import http from "node:http";
 import { homedir } from "node:os";
 import path from "node:path";
 import type { PluginSessionOpenRequest } from "@getpaseo/plugin/server";
@@ -10,9 +12,22 @@ type LaunchMcpServer = PluginSessionOpenRequest["mcpServers"][string];
 
 interface StoredOAuthEntry {
   serverUrl?: string;
-  discovery?: { authorizationServerMetadata?: { token_endpoint?: string } };
+  discovery?: {
+    authorizationServerUrl?: string;
+    authorizationServerMetadata?: {
+      authorization_endpoint?: string;
+      token_endpoint?: string;
+      registration_endpoint?: string;
+      scopes_supported?: string[];
+    };
+    resourceMetadata?: {
+      authorization_servers?: string[];
+      resource?: string;
+      scopes_supported?: string[];
+    };
+  };
   clientInformation?: { client_id?: string; client_secret?: string };
-  tokens?: { access_token?: string; refresh_token?: string; expires_in?: number };
+  tokens?: { access_token?: string; refresh_token?: string; expires_in?: number; scope?: string; token_type?: string };
   tokensExpireAt?: number;
 }
 
@@ -79,6 +94,10 @@ function resolveEnv(env: Record<string, string>): Record<string, string> {
   return resolved;
 }
 
+function oauthStoreKey(name: string, url: string): string {
+  return `mcp__${name.replace(/-/g, "_")}|${url}`;
+}
+
 function findOAuthRecord(
   name: string,
   url: string,
@@ -91,10 +110,14 @@ function findOAuthRecord(
     );
     if (found) return { key: found[0], entry: found[1] };
   }
-  const byUrl = Object.entries(store).find(
-    ([key, entry]) => !key.startsWith("__") && entry?.serverUrl === url,
-  );
-  return byUrl ? { key: byUrl[0], entry: byUrl[1] } : undefined;
+  // Only fall back by URL when no explicit per-name oauth config distinguishes multiple accounts (e.g. gmail vs gmail-personal).
+  if (!name.includes("-")) {
+    const byUrl = Object.entries(store).find(
+      ([key, entry]) => !key.startsWith("__") && entry?.serverUrl === url,
+    );
+    if (byUrl) return { key: byUrl[0], entry: byUrl[1] };
+  }
+  return undefined;
 }
 
 function lookupFallbackClientCreds(name: string, url: string): { id?: string; secret?: string } {
@@ -120,28 +143,52 @@ function resolveTokenEndpoint(entry: StoredOAuthEntry, serverUrl: string): strin
   return undefined;
 }
 
-function persistRefreshedOAuth(
-  key: string,
-  tokens: { access_token: string; refresh_token?: string; expires_in?: number },
-): void {
+function writeOAuthStore(store: Record<string, StoredOAuthEntry>): void {
+  const filePath = mcpAuthPath();
+  mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  const tmp = `${filePath}.mcpsly.${process.pid}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(store, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  renameSync(tmp, filePath);
+}
+
+function invalidateStoredOAuthTokens(key: string): void {
   const filePath = mcpAuthPath();
   if (!existsSync(filePath)) return;
   try {
     const store = readJsonSafe<Record<string, StoredOAuthEntry>>(filePath);
     if (!store || !store[key]) return;
-    const entry = store[key];
+    delete store[key]!.tokens;
+    delete store[key]!.tokensExpireAt;
+    writeOAuthStore(store);
+  } catch {
+    // Best-effort cleanup of revoked tokens.
+  }
+}
+
+function persistRefreshedOAuth(
+  key: string,
+  tokens: { access_token: string; refresh_token?: string; expires_in?: number; scope?: string; token_type?: string },
+  extra?: { serverUrl?: string; discovery?: StoredOAuthEntry["discovery"]; clientInformation?: StoredOAuthEntry["clientInformation"] },
+): void {
+  try {
+    const store = readJsonSafe<Record<string, StoredOAuthEntry>>(mcpAuthPath()) ?? {};
+    const entry: StoredOAuthEntry = store[key] ?? { ...(extra?.serverUrl ? { serverUrl: extra.serverUrl } : {}) };
+    if (extra?.serverUrl) entry.serverUrl = extra.serverUrl;
+    if (extra?.discovery) entry.discovery = extra.discovery;
+    if (extra?.clientInformation) entry.clientInformation = extra.clientInformation;
     entry.tokens = {
       ...(entry.tokens ?? {}),
       access_token: tokens.access_token,
       ...(tokens.refresh_token ? { refresh_token: tokens.refresh_token } : {}),
       ...(typeof tokens.expires_in === "number" ? { expires_in: tokens.expires_in } : {}),
+      ...(tokens.scope ? { scope: tokens.scope } : {}),
+      ...(tokens.token_type ? { token_type: tokens.token_type } : {}),
     };
     if (typeof tokens.expires_in === "number" && Number.isFinite(tokens.expires_in)) {
       entry.tokensExpireAt = Date.now() + tokens.expires_in * 1000;
     }
-    const tmp = `${filePath}.mcpsly.${process.pid}.tmp`;
-    writeFileSync(tmp, `${JSON.stringify(store, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-    renameSync(tmp, filePath);
+    store[key] = entry;
+    writeOAuthStore(store);
   } catch {
     // Best-effort persistence: in-memory token still attaches to the current session.
   }
@@ -194,7 +241,15 @@ async function resolveOAuthToken(
         body: body.toString(),
         signal: controller.signal,
       });
-      if (!response.ok) return access;
+      if (!response.ok) {
+        const errBody = await response.text().catch(() => "");
+        // Clear revoked/expired tokens (e.g. invalid_grant) so authReady reflects reality immediately.
+        if (response.status === 400 && /invalid_grant|invalid_token/i.test(errBody)) {
+          invalidateStoredOAuthTokens(key);
+          return undefined;
+        }
+        return access;
+      }
       const refreshed = (await response.json()) as {
         access_token?: string;
         refresh_token?: string;
@@ -579,4 +634,358 @@ export async function probeMcpServer(server: ParsedMcpServer): Promise<McpProbeR
     return probeStdioServer(launch.command, launch.args, launch.env);
   }
   return probeHttpServer(launch.type, launch.url, launch.headers);
+}
+
+const activeOAuthServers = new Map<number, { server: http.Server; timer: ReturnType<typeof setTimeout> }>();
+
+function closeActiveOAuthListener(port: number): void {
+  const existing = activeOAuthServers.get(port);
+  if (!existing) return;
+  clearTimeout(existing.timer);
+  activeOAuthServers.delete(port);
+  try {
+    existing.server.close();
+  } catch {
+    // Ignore close errors.
+  }
+}
+
+export function closeAllOAuthListeners(): void {
+  for (const port of [...activeOAuthServers.keys()]) {
+    closeActiveOAuthListener(port);
+  }
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function findCachedDiscoveryByUrl(serverUrl: string): StoredOAuthEntry["discovery"] | undefined {
+  const store = readJsonSafe<Record<string, StoredOAuthEntry>>(mcpAuthPath());
+  if (!store) return undefined;
+  for (const [key, entry] of Object.entries(store)) {
+    if (key.startsWith("__")) continue;
+    if (entry?.serverUrl === serverUrl && entry.discovery?.authorizationServerMetadata?.authorization_endpoint) {
+      return entry.discovery;
+    }
+  }
+  return undefined;
+}
+
+async function fetchJsonSafe<T>(url: string, timeoutMs = 8_000): Promise<T | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      headers: { accept: "application/json" },
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as T;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function discoverOAuthMetadata(
+  serverUrl: string,
+  existing?: StoredOAuthEntry["discovery"],
+): Promise<{
+  authorizationEndpoint: string;
+  tokenEndpoint: string;
+  registrationEndpoint?: string;
+  scopes: string[];
+  discovery: StoredOAuthEntry["discovery"];
+} | null> {
+  let resourceMeta = existing?.resourceMetadata;
+  let authServerMeta = existing?.authorizationServerMetadata;
+  let authServerUrl = existing?.authorizationServerUrl;
+
+  if (!resourceMeta) {
+    try {
+      const u = new URL(serverUrl);
+      const pathClean = u.pathname.replace(/\/+$/, "");
+      const candidates = [
+        `${u.origin}/.well-known/oauth-protected-resource${pathClean}`,
+        `${u.origin}/.well-known/oauth-protected-resource`,
+      ];
+      for (const candidate of candidates) {
+        const fetched = await fetchJsonSafe<NonNullable<StoredOAuthEntry["discovery"]>["resourceMetadata"]>(candidate);
+        if (fetched && (fetched.authorization_servers?.length || fetched.scopes_supported?.length)) {
+          resourceMeta = fetched;
+          break;
+        }
+      }
+    } catch {
+      // Ignore invalid URL.
+    }
+  }
+
+  authServerUrl = authServerUrl ?? resourceMeta?.authorization_servers?.[0];
+  if (!authServerUrl) {
+    try {
+      const u = new URL(serverUrl);
+      if (u.hostname.endsWith(".googleapis.com")) {
+        authServerUrl = "https://accounts.google.com/";
+      } else {
+        authServerUrl = u.origin;
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  if (!authServerMeta?.authorization_endpoint || !authServerMeta?.token_endpoint) {
+    const base = authServerUrl.replace(/\/+$/, "");
+    const fetched =
+      (await fetchJsonSafe<NonNullable<StoredOAuthEntry["discovery"]>["authorizationServerMetadata"]>(
+        `${base}/.well-known/oauth-authorization-server`,
+      )) ??
+      (await fetchJsonSafe<NonNullable<StoredOAuthEntry["discovery"]>["authorizationServerMetadata"]>(
+        `${base}/.well-known/openid-configuration`,
+      ));
+    if (fetched) {
+      authServerMeta = fetched;
+    }
+  }
+
+  let authorizationEndpoint = authServerMeta?.authorization_endpoint;
+  let tokenEndpoint = authServerMeta?.token_endpoint;
+  if (!authorizationEndpoint || !tokenEndpoint) {
+    try {
+      const host = new URL(serverUrl).hostname;
+      if (host.endsWith(".googleapis.com")) {
+        authorizationEndpoint = authorizationEndpoint ?? "https://accounts.google.com/o/oauth2/v2/auth";
+        tokenEndpoint = tokenEndpoint ?? "https://oauth2.googleapis.com/token";
+      }
+    } catch {
+      // Ignore.
+    }
+  }
+
+  if (!authorizationEndpoint || !tokenEndpoint) return null;
+
+  const scopes =
+    resourceMeta?.scopes_supported?.filter((s): s is string => typeof s === "string" && s.length > 0) ??
+    authServerMeta?.scopes_supported?.filter((s): s is string => typeof s === "string" && s.length > 0) ??
+    [];
+
+  return {
+    authorizationEndpoint,
+    tokenEndpoint,
+    registrationEndpoint: authServerMeta?.registration_endpoint,
+    scopes,
+    discovery: {
+      authorizationServerUrl: authServerUrl,
+      authorizationServerMetadata: authServerMeta ?? {
+        authorization_endpoint: authorizationEndpoint,
+        token_endpoint: tokenEndpoint,
+      },
+      ...(resourceMeta ? { resourceMetadata: resourceMeta } : {}),
+    },
+  };
+}
+
+/**
+ * Starts a loopback OAuth 2.0 PKCE sign-in flow for an HTTP/SSE MCP server and returns the
+ * browser authorization URL. Saves fresh tokens to `~/.pi/agent/mcp-auth.json` on callback.
+ */
+export async function startInteractiveOAuthSignIn(
+  server: ParsedMcpServer,
+  onComplete: () => Promise<void>,
+): Promise<{ authUrl: string } | null> {
+  if (!server.url || server.transport === "stdio") return null;
+
+  const existingRecord = findOAuthRecord(server.name, server.url);
+  const cachedDiscovery = existingRecord?.entry.discovery ?? findCachedDiscoveryByUrl(server.url);
+  const discovered = await discoverOAuthMetadata(server.url, cachedDiscovery);
+  if (!discovered) return null;
+
+  const fallbackCreds = lookupFallbackClientCreds(server.name, server.url);
+  let clientId =
+    server.oauth?.clientId ??
+    existingRecord?.entry.clientInformation?.client_id ??
+    fallbackCreds.id;
+  let clientSecret =
+    server.oauth?.clientSecret ??
+    existingRecord?.entry.clientInformation?.client_secret ??
+    fallbackCreds.secret;
+
+  const preferredPort = server.oauth?.callbackPort ?? 0;
+  if (preferredPort > 0) {
+    closeActiveOAuthListener(preferredPort);
+  }
+
+  const codeVerifier = randomBytes(32).toString("base64url");
+  const codeChallenge = createHash("sha256").update(codeVerifier).digest("base64url");
+  const state = randomBytes(24).toString("hex");
+  const key = oauthStoreKey(server.name, server.url);
+
+  const listener = await new Promise<{ httpServer: http.Server; port: number; redirectUri: string }>(
+    (resolve, reject) => {
+      const httpServer = http.createServer();
+      httpServer.on("error", reject);
+      httpServer.listen(preferredPort, "127.0.0.1", () => {
+        const addr = httpServer.address();
+        if (!addr || typeof addr === "string") {
+          httpServer.close();
+          reject(new Error("Failed to bind local OAuth callback port."));
+          return;
+        }
+        resolve({
+          httpServer,
+          port: addr.port,
+          redirectUri: `http://127.0.0.1:${addr.port}/callback`,
+        });
+      });
+    },
+  );
+
+  // If no static clientId exists, attempt RFC 7591 dynamic client registration.
+  if (!clientId && discovered.registrationEndpoint) {
+    try {
+      const regRes = await fetch(discovered.registrationEndpoint, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          client_name: `MCPsly (${server.name})`,
+          redirect_uris: [listener.redirectUri],
+          grant_types: ["authorization_code", "refresh_token"],
+          response_types: ["code"],
+          token_endpoint_auth_method: "none",
+          application_type: "native",
+        }),
+      });
+      if (regRes.ok) {
+        const reg = (await regRes.json()) as { client_id?: string; client_secret?: string };
+        clientId = reg.client_id;
+        clientSecret = reg.client_secret;
+      }
+    } catch {
+      // Fall through to missing clientId check.
+    }
+  }
+
+  if (!clientId) {
+    listener.httpServer.close();
+    return null;
+  }
+
+  const timeout = setTimeout(() => {
+    closeActiveOAuthListener(listener.port);
+  }, 180_000);
+  timeout.unref?.();
+  activeOAuthServers.set(listener.port, { server: listener.httpServer, timer: timeout });
+
+  listener.httpServer.on("request", async (req, res) => {
+    try {
+      const reqUrl = new URL(req.url ?? "/", `http://127.0.0.1:${listener.port}`);
+      if (reqUrl.pathname !== "/callback") {
+        res.writeHead(404, { "content-type": "text/plain" });
+        res.end("Not found");
+        return;
+      }
+
+      const returnedState = reqUrl.searchParams.get("state");
+      const code = reqUrl.searchParams.get("code");
+      const errParam = reqUrl.searchParams.get("error");
+      if (errParam) {
+        res.writeHead(400, { "content-type": "text/html; charset=utf-8" });
+        res.end(`<h3>Authorization failed</h3><p>${escapeHtml(errParam)}</p>`);
+        closeActiveOAuthListener(listener.port);
+        return;
+      }
+      if (!code || returnedState !== state) {
+        res.writeHead(400, { "content-type": "text/html; charset=utf-8" });
+        res.end("<h3>Invalid OAuth callback state</h3>");
+        return;
+      }
+
+      const tokenBody = new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        redirect_uri: listener.redirectUri,
+        client_id: clientId!,
+        code_verifier: codeVerifier,
+      });
+      if (clientSecret) tokenBody.set("client_secret", clientSecret);
+
+      const tokenRes = await fetch(discovered.tokenEndpoint, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+        body: tokenBody.toString(),
+      });
+      const tokenJson = (await tokenRes.json().catch(() => ({}))) as {
+        access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
+        scope?: string;
+        token_type?: string;
+        error?: string;
+        error_description?: string;
+      };
+
+      if (!tokenRes.ok || !tokenJson.access_token) {
+        res.writeHead(500, { "content-type": "text/html; charset=utf-8" });
+        res.end(
+          `<h3>Token exchange failed</h3><p>${escapeHtml(tokenJson.error_description || tokenJson.error || `HTTP ${tokenRes.status}`)}</p>`,
+        );
+        closeActiveOAuthListener(listener.port);
+        return;
+      }
+
+      persistRefreshedOAuth(
+        key,
+        {
+          access_token: tokenJson.access_token,
+          refresh_token: tokenJson.refresh_token,
+          expires_in: tokenJson.expires_in,
+          scope: tokenJson.scope ?? (discovered.scopes.length > 0 ? discovered.scopes.join(" ") : undefined),
+          token_type: tokenJson.token_type,
+        },
+        {
+          serverUrl: server.url,
+          discovery: discovered.discovery,
+          clientInformation: {
+            client_id: clientId!,
+            ...(clientSecret ? { client_secret: clientSecret } : {}),
+          },
+        },
+      );
+
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        `<!doctype html><html><body style="font-family:-apple-system,sans-serif;padding:40px;background:#111;color:#f5f5f5"><h2>Connected ${escapeHtml(server.name)} to MCPsly</h2><p>OAuth credentials saved and synced across Paseo and CLIs. You can close this tab.</p></body></html>`,
+      );
+      closeActiveOAuthListener(listener.port);
+      await onComplete().catch(() => undefined);
+    } catch (err) {
+      res.writeHead(500, { "content-type": "text/plain" });
+      res.end(err instanceof Error ? err.message : "OAuth error");
+      closeActiveOAuthListener(listener.port);
+    }
+  });
+
+  const authUrl = new URL(discovered.authorizationEndpoint);
+  authUrl.searchParams.set("response_type", "code");
+  authUrl.searchParams.set("client_id", clientId);
+  authUrl.searchParams.set("redirect_uri", listener.redirectUri);
+  authUrl.searchParams.set("code_challenge", codeChallenge);
+  authUrl.searchParams.set("code_challenge_method", "S256");
+  authUrl.searchParams.set("state", state);
+  if (discovered.scopes.length > 0) {
+    authUrl.searchParams.set("scope", discovered.scopes.join(" "));
+  }
+  if (authUrl.hostname === "accounts.google.com") {
+    authUrl.searchParams.set("access_type", "offline");
+    authUrl.searchParams.set("prompt", "consent");
+  }
+
+  return { authUrl: authUrl.toString() };
 }

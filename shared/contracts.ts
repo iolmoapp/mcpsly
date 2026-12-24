@@ -184,6 +184,7 @@ export const reconnectServerRpc = defineRpc({
     toolCount: z.number().nullable(),
     authKind: McpAuthKindSchema,
     authReady: z.boolean(),
+    authUrl: z.string().optional(),
     reloadedSessions: z.number(),
     queuedSessions: z.number(),
     message: z.string(),

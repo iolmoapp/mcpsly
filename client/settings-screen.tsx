@@ -18,7 +18,7 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ActivityIndicator, Image, Pressable, Text, View } from "react-native";
+import { ActivityIndicator, Image, Linking, Pressable, Text, View } from "react-native";
 import {
   createServerRpc,
   DEFAULT_CONFIG_PATH,
@@ -194,6 +194,7 @@ export function McpslySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const [newEnabledByDefault, setNewEnabledByDefault] = useState(true);
   const [formError, setFormError] = useState<string | null>(null);
   const [reconnectingName, setReconnectingName] = useState<string | null>(null);
+  const [pendingAuth, setPendingAuth] = useState<{ name: string; url: string } | null>(null);
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
@@ -378,6 +379,12 @@ export function McpslySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     onSuccess: (result) => {
       queryClient.setQueryData(["mcpsly", "global"], result.state);
       void queryClient.invalidateQueries({ queryKey: ["mcpsly", "sync"] });
+      if (result.authUrl) {
+        setPendingAuth({ name: result.name, url: result.authUrl });
+        void Linking.openURL(result.authUrl).catch(() => undefined);
+        toast.show(`${result.name}: Complete OAuth sign-in in your browser`, { variant: "info" });
+        return;
+      }
       const parts: string[] = [result.message];
       if (result.reloadedSessions > 0) {
         parts.push(
@@ -454,6 +461,15 @@ export function McpslySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   };
 
   const servers = stateQuery.data?.servers ?? [];
+
+  useEffect(() => {
+    if (!pendingAuth) return;
+    const match = servers.find((s) => s.name === pendingAuth.name);
+    if (match?.authReady) {
+      setPendingAuth(null);
+      toast.show(`${match.name}: OAuth connected and synced`, { variant: "success" });
+    }
+  }, [pendingAuth, servers, toast]);
   const enabledCount = servers.filter((s) => s.defaultEnabled).length;
   const allEnabled = servers.length > 0 && enabledCount === servers.length;
   const noneEnabled = servers.length > 0 && enabledCount === 0;
@@ -870,6 +886,35 @@ export function McpslySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         }
       >
         <SettingsCard>
+          {pendingAuth ? (
+            <SettingsRow
+              label={`Finish OAuth sign-in for ${pendingAuth.name}`}
+              hint="If your browser did not open automatically, click Open sign-in to authorize and save fresh tokens."
+            >
+              <View style={styles.inlineActions}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Open OAuth sign-in for ${pendingAuth.name}`}
+                  onPress={() => void Linking.openURL(pendingAuth.url).catch(() => undefined)}
+                  style={({ pressed }) => [
+                    styles.actionBtn,
+                    styles.actionBtnPrimary,
+                    { opacity: pressed ? 0.8 : 1 },
+                  ]}
+                >
+                  <Text style={styles.actionBtnPrimaryText}>Open sign-in</Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Dismiss sign-in prompt"
+                  onPress={() => setPendingAuth(null)}
+                  style={({ pressed }) => [styles.actionBtn, { opacity: pressed ? 0.75 : 1 }]}
+                >
+                  <Text style={styles.actionBtnText}>Dismiss</Text>
+                </Pressable>
+              </View>
+            </SettingsRow>
+          ) : null}
           {stateQuery.isLoading ? (
             <View style={{ padding: 20, alignItems: "center" }}>
               <ActivityIndicator color={colors.accent} />
