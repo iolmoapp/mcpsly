@@ -489,15 +489,39 @@ export function McpslySettingsScreen({ theme, layout }: PluginSurfaceProps) {
       inlineActions: {
         flexDirection: "row" as const,
         alignItems: "center" as const,
-        gap: 6,
+        flexWrap: "wrap" as const,
+        gap: 8,
+      },
+      cardToolbar: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        justifyContent: "space-between" as const,
+        flexWrap: "wrap" as const,
+        gap: 8,
+        paddingHorizontal: 14,
+        paddingVertical: 10,
+        borderBottomWidth: 1,
+        borderBottomColor: colors.border,
+      },
+      cardToolbarHint: {
+        flex: 1,
+        minWidth: 120,
+        fontSize: 12.5,
+        color: colors.foregroundMuted,
       },
       actionBtn: {
-        paddingHorizontal: 10,
-        paddingVertical: 5,
-        borderRadius: 7,
+        minHeight: 32,
+        paddingHorizontal: 12,
+        paddingVertical: 6,
+        borderRadius: 8,
         borderWidth: 1,
         borderColor: colors.border,
         backgroundColor: colors.surface2,
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+        gap: 5,
+        flexShrink: 0,
       },
       actionBtnPrimary: {
         borderColor: colors.accent,
@@ -505,13 +529,17 @@ export function McpslySettingsScreen({ theme, layout }: PluginSurfaceProps) {
       },
       actionBtnText: {
         color: colors.foreground,
-        fontSize: 12,
-        fontWeight: "600" as const,
+        fontSize: 12.5,
+        lineHeight: 16,
+        fontWeight: "500" as const,
+        includeFontPadding: false,
       },
       actionBtnPrimaryText: {
         color: colors.accentForeground,
-        fontSize: 12,
-        fontWeight: "600" as const,
+        fontSize: 12.5,
+        lineHeight: 16,
+        fontWeight: "500" as const,
+        includeFontPadding: false,
       },
       actionBtnDanger: {
         borderColor: colors.statusDanger,
@@ -519,12 +547,15 @@ export function McpslySettingsScreen({ theme, layout }: PluginSurfaceProps) {
       },
       actionBtnDangerText: {
         color: "#ffffff",
-        fontSize: 12,
-        fontWeight: "600" as const,
+        fontSize: 12.5,
+        lineHeight: 16,
+        fontWeight: "500" as const,
+        includeFontPadding: false,
       },
       actionBtnRow: {
         flexDirection: "row" as const,
         alignItems: "center" as const,
+        justifyContent: "center" as const,
         gap: 5,
       },
       rowControls: {
@@ -597,12 +628,17 @@ export function McpslySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         paddingTop: 4,
       },
       modalBtn: {
+        minHeight: 34,
         paddingHorizontal: 14,
         paddingVertical: 8,
         borderRadius: 8,
         borderWidth: 1,
         borderColor: colors.border,
         backgroundColor: colors.surface2,
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+        flexShrink: 0,
       },
       mediaCard: {
         borderRadius: 14,
@@ -774,33 +810,37 @@ export function McpslySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection
-        title="Cross-platform CLI & Bot sync"
-        trailing={
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Sync MCP servers across all platforms now"
-            disabled={syncNowMutation.isPending || !(settingsValues?.syncCliConfigs ?? true)}
-            onPress={() => syncNowMutation.mutate()}
-            style={({ pressed }) => [
-              styles.actionBtn,
-              {
-                opacity:
-                  syncNowMutation.isPending || !(settingsValues?.syncCliConfigs ?? true)
-                    ? 0.45
-                    : pressed
-                      ? 0.75
-                      : 1,
-              },
-            ]}
-          >
-            <Text style={styles.actionBtnText}>
-              {syncNowMutation.isPending ? "Syncing..." : "Sync now"}
-            </Text>
-          </Pressable>
-        }
-      >
+      <SettingsSection title="Cross-platform CLI & Bot sync">
         <SettingsCard>
+          <View style={styles.cardToolbar}>
+            <Text style={styles.cardToolbarHint} numberOfLines={2}>
+              {syncQuery.data
+                ? `${syncQuery.data.platforms.filter((p) => p.installed && p.enabled).length} active platform${syncQuery.data.platforms.filter((p) => p.installed && p.enabled).length === 1 ? "" : "s"}`
+                : "Sync MCP servers across CLIs and Bots"}
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Sync MCP servers across all platforms now"
+              disabled={syncNowMutation.isPending || !(settingsValues?.syncCliConfigs ?? true)}
+              onPress={() => syncNowMutation.mutate()}
+              style={({ pressed }) => [
+                styles.actionBtn,
+                {
+                  opacity:
+                    syncNowMutation.isPending || !(settingsValues?.syncCliConfigs ?? true)
+                      ? 0.45
+                      : pressed
+                        ? 0.75
+                        : 1,
+                },
+              ]}
+            >
+              <Icon name="RefreshCw" size={13} color={colors.foreground} />
+              <Text numberOfLines={1} style={styles.actionBtnText}>
+                {syncNowMutation.isPending ? "Syncing..." : "Sync now"}
+              </Text>
+            </Pressable>
+          </View>
           <SettingsSwitch
             label="Bidirectional sync across terminal CLIs & Bots"
             hint="Keeps standalone Pi, OpenCode, Antigravity, Gem, Codex, and Claude Code CLIs in sync with General Settings defaults, and imports any MCP added in any CLI or Paseo Bot while isolating per-session Paseo switches."
@@ -838,8 +878,9 @@ export function McpslySettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
       <SettingsSection
         title={`Default MCP servers for new sessions (${enabledCount}/${servers.length})`}
-        trailing={
-          <View style={styles.inlineActions}>
+      >
+        <SettingsCard>
+          <View style={styles.cardToolbar}>
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Add a new shared MCP server"
@@ -847,15 +888,16 @@ export function McpslySettingsScreen({ theme, layout }: PluginSurfaceProps) {
               style={({ pressed }) => [
                 styles.actionBtn,
                 styles.actionBtnPrimary,
-                styles.actionBtnRow,
                 { opacity: pressed ? 0.8 : 1 },
               ]}
             >
               <Icon name="Plus" size={13} color={colors.accentForeground} />
-              <Text style={styles.actionBtnPrimaryText}>Add MCP</Text>
+              <Text numberOfLines={1} style={styles.actionBtnPrimaryText}>
+                Add MCP
+              </Text>
             </Pressable>
             {servers.length > 0 ? (
-              <>
+              <View style={styles.inlineActions}>
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="Enable all default MCP servers"
@@ -866,7 +908,9 @@ export function McpslySettingsScreen({ theme, layout }: PluginSurfaceProps) {
                     { opacity: allEnabled ? 0.45 : pressed ? 0.75 : 1 },
                   ]}
                 >
-                  <Text style={styles.actionBtnText}>All on</Text>
+                  <Text numberOfLines={1} style={styles.actionBtnText}>
+                    All on
+                  </Text>
                 </Pressable>
                 <Pressable
                   accessibilityRole="button"
@@ -878,14 +922,13 @@ export function McpslySettingsScreen({ theme, layout }: PluginSurfaceProps) {
                     { opacity: noneEnabled ? 0.45 : pressed ? 0.75 : 1 },
                   ]}
                 >
-                  <Text style={styles.actionBtnText}>All off</Text>
+                  <Text numberOfLines={1} style={styles.actionBtnText}>
+                    All off
+                  </Text>
                 </Pressable>
-              </>
+              </View>
             ) : null}
           </View>
-        }
-      >
-        <SettingsCard>
           {pendingAuth ? (
             <SettingsRow
               label={`Finish OAuth sign-in for ${pendingAuth.name}`}
