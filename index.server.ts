@@ -425,10 +425,12 @@ export default function contribute(server: PluginServerContext) {
 
     // If OAuth credentials are missing or rejected (401/403/invalid_grant), launch interactive browser OAuth sign-in.
     const needsOAuthSignIn =
-      !probe.ok &&
       entry.transport !== "stdio" &&
-      (authKind === "oauth" || Boolean(entry.oauth) || /401|403|auth/i.test(probe.message));
+      (((authKind === "oauth" || Boolean(entry.oauth)) && !authReady) ||
+        (!probe.ok &&
+          (authKind === "oauth" || Boolean(entry.oauth) || /401|403|auth/i.test(probe.message))));
 
+    let oauthStartError: string | null = null;
     if (needsOAuthSignIn) {
       const oauthFlow = await startInteractiveOAuthSignIn(entry, async () => {
         if (runtime.syncCliConfigs) {
@@ -436,7 +438,10 @@ export default function contribute(server: PluginServerContext) {
         }
         await reloadMatchingSessions();
         store.emit(null);
-      }).catch(() => null);
+      }).catch((err: unknown) => {
+        oauthStartError = err instanceof Error ? err.message : String(err);
+        return null;
+      });
 
       if (oauthFlow?.authUrl) {
         store.emit(null);
@@ -474,7 +479,7 @@ export default function contribute(server: PluginServerContext) {
       authReady,
       reloadedSessions,
       queuedSessions,
-      message: probe.message,
+      message: oauthStartError ? `${probe.message} (${oauthStartError})` : probe.message,
       state,
     };
   });

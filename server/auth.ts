@@ -633,6 +633,27 @@ export async function probeMcpServer(server: ParsedMcpServer): Promise<McpProbeR
   if (launch.type === "stdio") {
     return probeStdioServer(launch.command, launch.args, launch.env);
   }
+  // Some HTTP MCP endpoints (e.g. Google Workspace MCPs) answer initialize + tools/list
+  // with HTTP 200 even without a Bearer token and only return 401 on tools/call.
+  // Fail auth probe explicitly when configured OAuth or provider credentials are missing.
+  const hasAuthHeader = Object.keys(launch.headers ?? {}).some(
+    (k) => k.toLowerCase() === "authorization",
+  );
+  const { authKind, authReady } = inspectServerAuth(server);
+  if ((authKind === "oauth" || Boolean(server.oauth)) && (!hasAuthHeader || !authReady)) {
+    return {
+      ok: false,
+      toolCount: null,
+      message: "OAuth sign-in required — authenticate in browser",
+    };
+  }
+  if (authKind === "provider" && (!hasAuthHeader || !authReady)) {
+    return {
+      ok: false,
+      toolCount: null,
+      message: "Provider authentication missing",
+    };
+  }
   return probeHttpServer(launch.type, launch.url, launch.headers);
 }
 

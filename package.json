@@ -1,6 +1,6 @@
 {
   "name": "mcpsly",
-  "version": "1.6.1",
+  "version": "1.6.2",
   "private": true,
   "description": "Single source of truth for shared MCP servers across Paseo agents, Bots, and standalone CLIs (Pi, OpenCode, Antigravity, Gem, Gemini, Codex, Claude Code) — add, edit, reconnect, toggle, sync, and delete MCPs everywhere.",
   "license": "MIT",
