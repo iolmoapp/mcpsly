@@ -37,6 +37,12 @@ One shared MCP server catalog to add, toggle, sync, and delete MCPs everywhere �
 | **Paseo Bots & Subagents** | Inherited via `agent.open.before` | Automatic via Paseo hook | Yes (`assistants.json`) | Per-session switches |
 | **Copilot / OMP / ACP** | Paseo `agent.open.before` | — | — | Per-session switches |
 
+Codex sessions isolate MCP configuration while sharing SQLite storage through
+`CODEX_SQLITE_HOME` (defaults to the original Codex home). Existing database
+overrides take precedence. Restart existing Codex processes after upgrading.
+Legacy shadows with local SQLite files are retained on archive for recovery.
+This change does not repair previously corrupted databases.
+
 ## Requirements
 
 - Paseo `>=0.20.3` (daemon & app)

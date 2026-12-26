@@ -73,14 +73,19 @@ function writeFileIfChanged(filePath: string, content: string, mode = 0o600): vo
  * Mirrors every entry of sourceDir into shadowDir via symlinks except excludedNames.
  * Existing non-symlink files inside shadowDir (such as per-session mcp.json) are preserved.
  */
-function syncShadowLinks(sourceDir: string, shadowDir: string, excludedNames: ReadonlySet<string>): void {
+function syncShadowLinks(
+  sourceDir: string,
+  shadowDir: string,
+  excludedNames: ReadonlySet<string>,
+  excludeEntry?: (name: string) => boolean,
+): void {
   mkdirSync(shadowDir, { recursive: true, mode: 0o700 });
 
   const desiredTargets = new Map<string, string>();
   if (existsSync(sourceDir)) {
     try {
       for (const entry of readdirSync(sourceDir)) {
-        if (excludedNames.has(entry)) continue;
+        if (excludedNames.has(entry) || excludeEntry?.(entry)) continue;
         desiredTargets.set(entry, path.join(sourceDir, entry));
       }
     } catch {
@@ -208,23 +213,35 @@ function preparePiSession(input: SessionIsolationInput): SessionIsolationPatch {
   };
 }
 
+function isCodexSqliteFile(name: string): boolean {
+  return /\.sqlite3?(?:$|-)/i.test(name);
+}
+
 function prepareCodexShadow(request: PluginSessionOpenRequest): SessionIsolationPatch {
-  const sessionDir = sessionRoot(request.agentId, "codex");
+  // Leave old shadows untouched: they may contain live or uncheckpointed WALs.
+  const sessionDir = sessionRoot(request.agentId, "codex-v2");
+  const legacyDir = sessionRoot(request.agentId, "codex");
   const defaultDir = path.join(homedir(), ".codex");
   const candidateSource =
     request.env?.CODEX_HOME?.trim() ||
     process.env.CODEX_HOME?.trim() ||
     defaultDir;
-  const sourceDir = isSameOrInside(candidateSource, sessionDir) ? defaultDir : candidateSource;
+  const sourceDir = isSameOrInside(candidateSource, sessionDir) || isSameOrInside(candidateSource, legacyDir)
+    ? defaultDir
+    : candidateSource;
 
-  syncShadowLinks(sourceDir, sessionDir, new Set(["config.toml"]));
+  // SQLite opens sidecars relative to the database path. Linking them individually
+  // can split one database across multiple WALs when a sidecar appears or disappears.
+  const sqliteHome = request.env?.CODEX_SQLITE_HOME?.trim() ||
+    process.env.CODEX_SQLITE_HOME?.trim() || path.resolve(sourceDir);
+  syncShadowLinks(sourceDir, sessionDir, new Set(["config.toml"]), isCodexSqliteFile);
   const srcTomlPath = path.join(sourceDir, "config.toml");
   const stripped = existsSync(srcTomlPath)
     ? stripAllCodexMcpSections(readFileSync(srcTomlPath, "utf8"))
     : "";
   writeFileIfChanged(path.join(sessionDir, "config.toml"), stripped, 0o600);
   return {
-    env: { CODEX_HOME: sessionDir },
+    env: { CODEX_HOME: sessionDir, CODEX_SQLITE_HOME: sqliteHome },
   };
 }
 
@@ -461,6 +478,11 @@ export function cleanupSessionIsolationDir(agentId: string): void {
   const dir = path.join(mcpslyDataDir(), "sessions", safeSessionKey(agentId));
   if (existsSync(dir)) {
     try {
+      // Older shadows can contain the only copy of a database or its WAL.
+      const legacy = path.join(dir, "codex");
+      if (existsSync(legacy) && readdirSync(legacy).some((name) =>
+        isCodexSqliteFile(name) && lstatSync(path.join(legacy, name)).isFile()
+      )) return;
       rmSync(dir, { recursive: true, force: true });
     } catch {
       // Best-effort cleanup.
